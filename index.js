@@ -522,7 +522,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.2";
+const HUD_BUILD = "2026-11-28.3";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -562,6 +562,7 @@ const defaultUiSettings = {
   minTabY: null,          // where the side tab was slid to: its centre, as a fraction of the screen height
   minLock: false,         // the minimized tab / button can't be moved
   meterIcons: {},         // System and Gray Fog: icons chosen for meters, by meter name (like meterColors)
+  loreOnly: false,        // Lore & Notes only: no RPG state, no prompt changes, just the Lore and Notes tabs
   statusCorner: false,    // Classic / System / Gray Fog: your current statuses and timers in the top-left corner
   statusCornerMin: false, // ...and keep them there while the HUD is minimized
   statusCornerOpen: false, // the corner shows names (true) or just icons (false); tap it to switch
@@ -4125,12 +4126,16 @@ function renderClassicSkin() {
   const FONT_FAMILY = uiSettings.fontFamily || "'Courier New', Courier, monospace";
   const FONT_SIZE = `${0.9 * hudFontScale()}em`;
 
-  let latest = { status: "nochat", label: "", detail: "" };
-  try {
-    const context = SillyTavern.getContext();
-    const chat = context?.chat;
-    latest = updateLatestStatusAndToast(chat);
-  } catch {}
+  const LO = !!uiSettings.loreOnly;   // Lore & Notes only
+  if (LO && !["lore", "notes"].includes(activeTab)) activeTab = "lore";
+  let latest = { status: "nochat", label: LO ? "Lore & Notes" : "", detail: "" };
+  if (!LO) {
+    try {
+      const context = SillyTavern.getContext();
+      const chat = context?.chat;
+      latest = updateLatestStatusAndToast(chat);
+    } catch {}
+  }
 
   if (isMinimized) {
       const dot = indicatorColor(latest?.status);
@@ -4379,6 +4384,12 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         </div>
 
         <div data-scroll-key="c:settings" style="flex:1; overflow:auto; padding-right:4px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:${LO ? "6" : "12"}px; background:rgba(255,255,255,0.05); padding:8px; border-radius:4px;">
+            <span title="Turns off everything to do with RPG state (reading replies, the status window, prompt changes) and keeps only the Lore and Notes tabs. For bots that aren't RPGs.">Lore &amp; Notes only</span>
+            <input type="checkbox" id="rpg-settings-loreonly" ${LO ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
+          </div>
+          ${LO ? `<div style="font-size:0.72em; color:#888; margin-bottom:12px; line-height:1.3;">RPG features are off: replies aren't read, nothing is added to the prompt, and only Lore and Notes are shown. Turn this off to get everything back.</div>` : ""}
+          <div${LO ? ' style="display:none"' : ""}>
           <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Actions</div>
 
           <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:12px;">
@@ -4473,6 +4484,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
           </div>`}
         </div>`; })() : ""}
 
+          </div>
         <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Appearance</div>
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
           <span style="font-size:0.8em; color:#ddd;" title="Stop the minimized tab (or Gray Fog's round button) from being moved">Lock minimized tab position</span>
@@ -4480,11 +4492,11 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         </div>
         ${(() => { const moved = Number.isFinite(uiSettings.minTabY) || !!uiSettings.fogOrbPos;
           return `<button id="rpg-settings-minreset" style="width:100%; background:#222; border:1px solid #555; color:#ddd; padding:6px; margin-bottom:6px; cursor:pointer;${moved ? "" : " opacity:.45;"}" ${moved ? "" : "disabled"} title="Put the minimized tab (and Gray Fog's round button) back where they started">⇕ Reset minimized tab position</button>`; })()}
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
+        <div style="display:${LO ? "none" : "flex"}; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
           <span style="font-size:0.8em; color:#ddd;" title="Your current statuses, buffs, debuffs and timers as small icons in the top-left corner. Tap them to show names and time left.">Show status in the top-left corner</span>
           <input type="checkbox" id="rpg-settings-sc" ${uiSettings.statusCorner ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
         </div>
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; padding-left:12px;${uiSettings.statusCorner ? "" : " opacity:.45;"}">
+        <div style="display:${LO ? "none" : "flex"}; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; padding-left:12px;${uiSettings.statusCorner ? "" : " opacity:.45;"}">
           <span style="font-size:0.8em; color:#ddd;" title="Off: only while the HUD is open. On: also while it's minimized.">Keep it showing when minimized</span>
           <input type="checkbox" id="rpg-settings-scmin" ${uiSettings.statusCornerMin ? "checked" : ""} ${uiSettings.statusCorner ? "" : "disabled"} style="cursor:pointer; width:18px; height:18px;">
         </div>
@@ -4534,6 +4546,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         <div style="font-size:0.7em; color:#888; margin-top:4px; line-height:1.3;">Drag the panel's left edge for width, the bottom edge for height, or the bottom-left corner for both. Dragging the width snaps to the size where the tabs fit exactly.</div>
         </div>
 
+          <div${LO ? ' style="display:none"' : ""}>
           <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Notes</div>
           <div style="font-size:0.75em; color:#777; line-height:1.3;">
             • HP/MP dropdown appears if values are strings like: <span style="color:#bbb;">"260 ((100+100)*1.3)"</span><br>
@@ -4544,6 +4557,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
             🟡 = Broken rpg_state.<br>
             🔴 = rpg_state in user message.<br>
             ⚪ = No rpg_state.
+          </div>
           </div>
         </div>
       </div>
@@ -4560,7 +4574,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 
     container.innerHTML = `
     ${SYS ? emblemLayersHtml() : ""}
-    ${SYS ? sysTopHtml({ root, display, type, isVehicle, latest, latestTitle, hpLabel, coin, time, meterEditorHtml }) : `
+    ${LO ? loreOnlyHeadHtml(SYS, borderColor) : SYS ? sysTopHtml({ root, display, type, isVehicle, latest, latestTitle, hpLabel, coin, time, meterEditorHtml }) : `
 	<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px; padding-bottom:5px; border-bottom:1px solid ${borderColor}; min-height:24px;">
 	  <div style="display:flex; align-items:center; gap:6px; min-width:0;">
 	    <span style="font-size:1.2em;">${icon}</span>
@@ -4622,6 +4636,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
     `}
 
       <div id="rpg-tab-strip" data-scroll-key="c:strip" style="display:flex; overflow-x:auto; white-space:nowrap; gap:2px; border-bottom:1px solid ${SYS ? "rgba(var(--t-143_208_255, 143,208,255),0.35)" : "#555"}; margin-bottom:5px; padding-bottom:2px; scrollbar-gutter:stable;">
+        ${LO ? `<div id="tab-lore" style="${tabStyle("lore")}">Lore</div><div id="tab-notes" style="${tabStyle("notes")}">Notes</div>` : `
         <div id="tab-party" style="${tabStyle("party")}">Party</div>
 		<div id="tab-bonds" style="${tabStyle("bonds")}">Bonds</div>
 	    <div id="tab-timers" style="${tabStyle("timers")}">Timers</div>
@@ -4633,7 +4648,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         <div id="tab-env" style="${tabStyle("env")}">Environment</div>
         <div id="tab-log" style="${tabStyle("log")}">Log</div>
         <div id="tab-lore" style="${tabStyle("lore")}">Lore</div>
-        <div id="tab-notes" style="${tabStyle("notes")}">Notes</div>
+        <div id="tab-notes" style="${tabStyle("notes")}">Notes</div>`}
       </div>
 
       ${CLASSIC_ED_CSS}
@@ -4652,7 +4667,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         ${activeTab === "notes" ? notesHtml() : ""}
       </div>
 
-      ${renderEnemySummary()}
+      ${LO ? "" : renderEnemySummary()}
 
     <div class="rpg-c-btns${FOG ? ` fog-dock${fogDockOpen || isSettingsOpen || classicInfo ? " open" : ""}${fogDockAnim ? " anim" : ""}` : ""}" style="
 	  position:absolute; left:10px; bottom:8px;
@@ -4665,12 +4680,12 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 	    box-sizing:border-box;
 	  ">${ico("⚙️", "gear")}</button>
 	
-	  <button id="rpg-scan-btn" title="Scan" style="
+	  ${LO ? "" : `<button id="rpg-scan-btn" title="Scan" style="
 	    background:#333; border:1px solid #C0A040; color:#fff;
 	    cursor:pointer; width:34px; height:26px;
 	    display:flex; align-items:center; justify-content:center;
 	    box-sizing:border-box;
-	  ">↻</button>
+	  ">↻</button>`}
 	  ${FOG ? `<button id="rpg-fog-dock" title="${fogDockOpen ? "Close the menu" : "Menu"}" aria-expanded="${fogDockOpen}">
 	    <svg viewBox="0 0 24 24" aria-hidden="true"${fogDockOpen ? ` style="animation-delay:-${Date.now() - fogDockOpenedAt}ms"` : ""}><g class="fog-star">
 	      <path d="M12 2.5 L13.6 10.4 L21.5 12 L13.6 13.6 L12 21.5 L10.4 13.6 L2.5 12 L10.4 10.4 Z" fill="currentColor"/>
@@ -4691,7 +4706,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 	</div>
 
 
-      ${SYS ? "" : `<div style="position:absolute; right:10px; bottom:10px; font-size:0.8em; color:#FFD700;">💰 ${escHtml(coin)}</div>`}
+      ${SYS || LO ? "" : `<div style="position:absolute; right:10px; bottom:10px; font-size:0.8em; color:#FFD700;">💰 ${escHtml(coin)}</div>`}
 
       <div id="rpg-resize-left" class="rpg-resize" data-resize="w" title="Drag to change the width"
         style="position:absolute; left:0; top:0; bottom:14px; width:9px;
@@ -4985,6 +5000,8 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
 	    uiSettings.minTabY = null; uiSettings.fogOrbPos = null; saveUiSettings(); renderRPG();
 	    if (window.toastr) hudToast.success("The minimized tab is back in its usual spot.");
 	  };
+	  const loEl = document.getElementById("rpg-settings-loreonly");
+	  if (loEl) { loEl.onclick = (e) => e.stopPropagation(); loEl.onchange = () => setLoreOnly(loEl.checked); }
 	  const scEl = document.getElementById("rpg-settings-sc");
 	  if (scEl) { scEl.onclick = (e) => e.stopPropagation(); scEl.onchange = () => { uiSettings.statusCorner = scEl.checked; saveUiSettings(); renderRPG(); }; }
 	  const scmEl = document.getElementById("rpg-settings-scmin");
@@ -5623,7 +5640,7 @@ const SC_MAX_ICONS = 10;
 function renderStatusCorner(squeeze = false) {
   const skin = uiSettings.skin || "classic";
   let el = document.getElementById("rpg-status-corner");
-  const want = uiSettings.statusCorner && skin !== "sao" && (!isMinimized || uiSettings.statusCornerMin);
+  const want = uiSettings.statusCorner && !uiSettings.loreOnly && skin !== "sao" && (!isMinimized || uiSettings.statusCornerMin);
   const items = want ? statusCornerItems() : [];
   if (!items.length) { if (el) el.remove(); return; }
   statusCornerEnsureCss();
@@ -7849,17 +7866,17 @@ function loreReason(r, byId) {
   }
   if (r.how === "chat") return `“${escHtml(r.key)}” in the chat`;
   if (r.how === "card") return `“${escHtml(r.key)}” in ${escHtml(r.where || "the card")}`;
-  if (r.how === "sticky") return r.stk === null ? "Still active from an earlier message" : `Still active from an earlier message · ${loreLeft(r.stk)}`;
+  if (r.how === "sticky") return r.stk == null ? "Still active from an earlier message" : `Still active from an earlier message · ${loreLeft(r.stk)}`;
   return escHtml(LORE_HOW[r.how]?.tip || "");
 }
 const loreLeft = (n) => n > 0 ? `${n} more message${n === 1 ? "" : "s"}` : "ends after this one";
 function loreTags(r) {
   const how = LORE_HOW[r.how] || LORE_HOW.ext;
-  const main = r.how === "sticky" && r.stk !== null
+  const main = r.how === "sticky" && r.stk != null
     ? `<span class="tag sticky" title="${escAttr(`${how.tip}: ${loreLeft(r.stk)}`)}">Sticky · ${r.stk}</span>`
     : `<span class="tag ${r.how}" title="${escAttr(how.tip)}">${how.tag}</span>`;
   // newly in by keyword, and set to stay on afterwards
-  const also = r.how !== "sticky" && r.stk !== null
+  const also = r.how !== "sticky" && r.stk != null
     ? `<span class="tag sticky" title="${escAttr(`Sticky: stays on for ${loreLeft(r.stk)}`)}">Sticky · ${r.stk}</span>` : "";
   return `<span class="tags">${main}${also}</span>`;
 }
@@ -7875,7 +7892,7 @@ function loreRow(r, byId, kids, depth) {
     <summary>${loreTags(r)}<span class="t">${escHtml(r.title)}</span><span class="why">${loreReason(r, byId)}</span></summary>
     <div class="rpg-lore-more">
       <div class="m">${escHtml(r.w || "")} · entry ${escHtml(String(r.uid))}${r.loop ? ` · step ${r.loop}` : ""}${r.norec ? " · its text doesn't trigger others" : ""}</div>
-      ${r.stk !== null ? `<div class="m">Sticky${r.stkN ? ` (${r.stkN} message${r.stkN === 1 ? "" : "s"})` : ""}: ${r.how === "sticky" ? "stays on for" : "now stays on for"} ${loreLeft(r.stk)}</div>` : ""}
+      ${r.stk != null ? `<div class="m">Sticky${r.stkN ? ` (${r.stkN} message${r.stkN === 1 ? "" : "s"})` : ""}: ${r.how === "sticky" ? "stays on for" : "now stays on for"} ${loreLeft(r.stk)}</div>` : ""}
       ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
       ${alsoFrom}${set_}
       ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
@@ -7945,10 +7962,36 @@ function loreHtml(inFull = false) {
     <div class="rpg-lore-list">${body}</div>
     <p class="rpg-notes-empty" id="rpg-lore-none" style="display:none">No entries match.</p>
     ${skipped}
+    ${(uiSettings.skin || "classic") === "sao" && !inFull ? "" : LORE_JUMPS}
   </div>`;
+}
+// jump to the top / bottom, shown only when there's somewhere to jump to (SAO's panel has its own)
+const LORE_JUMPS = `<div class="rpg-lore-jumps"><div class="in">
+  <button class="rpg-lore-jump up" title="Back to the top"><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.5 7.5L6 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <button class="rpg-lore-jump down" title="To the bottom"><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+</div></div>`;
+function loreBindJumps(root) {
+  root.querySelectorAll(".rpg-lore-jumps").forEach((j) => {
+    const box = j.closest(".rpg-lore-fs-body") || j.closest('[data-scroll-key^="c:body:"]');
+    const up = j.querySelector(".up"), down = j.querySelector(".down");
+    if (!box || !up || !down) return;
+    const update = () => {
+      const room = box.scrollHeight - box.clientHeight;
+      up.classList.toggle("show", room > 24 && box.scrollTop > 40);
+      down.classList.toggle("show", room > 24 && box.scrollTop < room - 40);
+    };
+    if (box.dataset.loreJumps !== "1") { box.dataset.loreJumps = "1"; box.addEventListener("scroll", () => { const jj = box.querySelector(".rpg-lore-jumps"); if (jj) jj._u?.(); }, { passive: true }); }
+    j._u = update;
+    update();
+    // opening or closing an entry changes how far there is to go
+    root.querySelectorAll(".rpg-lore-row, .rpg-lore-skip").forEach((d) => d.addEventListener("toggle", update));
+    up.onclick = (e) => { e.stopPropagation(); box.scrollTo({ top: 0, behavior: "smooth" }); };
+    down.onclick = (e) => { e.stopPropagation(); box.scrollTo({ top: box.scrollHeight, behavior: "smooth" }); };
+  });
 }
 function bindLore(root) {
   if (!root?.querySelector?.(".rpg-lore")) return;
+  loreBindJumps(root);
   const $ = (sel) => root.querySelector(sel);
   const recs = loreRecords();
   const at = Math.max(0, loreSel ? recs.findIndex((r) => r.id === loreSel) : 0);
@@ -8095,6 +8138,15 @@ const LORE_CSS = `
 .rpg-lore-acts{display:flex; flex-wrap:wrap; gap:5px}
 .rpg-lore-acts button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
 #rpg-lore-fs{display:inline-grid; place-items:center; min-width:26px}
+.rpg-lore-jumps{position:sticky; bottom:2px; height:0; z-index:3; pointer-events:none}
+.rpg-lore-jumps .in{position:absolute; right:0; bottom:0; display:flex; flex-direction:column; gap:5px}
+.rpg-lore-jump{width:26px; height:26px; border-radius:50%; padding:0; display:grid; place-items:center; cursor:pointer;
+  color:#fff; background:rgba(40,40,44,.35); border:1px solid rgba(160,160,170,.7); backdrop-filter:blur(1px);
+  opacity:0; transform:scale(.8); pointer-events:none; transition:opacity .2s, transform .2s, background .2s}
+.rpg-lore-jump svg{display:block}
+.rpg-lore-jump.show{opacity:.5; transform:none; pointer-events:auto}
+.rpg-lore-jump.show:hover, .rpg-lore-jump.show:focus-visible{opacity:.95; background:rgba(40,40,44,.65)}
+#rpg-lore-full.sao .rpg-lore-jump{color:#3b3b3b; background:rgba(255,255,255,.6); border-color:#9a968f}
 .rpg-lore-flash{outline:2px solid #ffd54f !important; outline-offset:2px; transition:outline-color 1.6s}
 
 /* full screen */
@@ -9460,6 +9512,33 @@ function hudFitWidthToTabs() {
   }
   saveUiSettings();
   return true;
+}
+
+// ---- Lore & Notes only ----
+function setLoreOnly(on) {
+  uiSettings.loreOnly = !!on;
+  saveUiSettings();
+  if (on) { if (!["lore", "notes"].includes(activeTab)) activeTab = "lore"; if (saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null; }
+  if (window.toastr) hudToast.info(on ? "Lore & Notes only: RPG features are off." : "RPG features are back on.");
+  renderRPG();
+  if (!on) { try { checkMessage(); } catch {} }   // read the chat again
+}
+function saoTabsShown() {
+  return uiSettings.loreOnly ? SAO_TABS.filter((t) => ["lore", "notes", "gear"].includes(t.id)) : SAO_TABS;
+}
+// the header that replaces the status window
+function loreOnlyHeadHtml(SYS, borderColor) {
+  if (SYS) {
+    return `<div class="sys-head">
+      <span class="sys-kind"></span>
+      <div class="sys-plate">LORE</div>
+      <div class="sys-ctl"><button id="rpg-min-btn" title="Minimize" style="cursor:pointer; font-size:12px; padding:0; font-weight:bold; line-height:18px; box-sizing:border-box;">_</button></div>
+    </div>`;
+  }
+  return `<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; padding-bottom:5px; border-bottom:1px solid ${borderColor}; min-height:24px;">
+    <span style="font-weight:bold; color:#C0A040; letter-spacing:.04em;">📖 Lore &amp; Notes</span>
+    <button id="rpg-min-btn" title="Minimize" style="background:#444; border:1px solid #777; color:#fff; cursor:pointer; font-size:12px; padding:0; width:36px; height:20px; font-weight:bold; line-height:18px; box-sizing:border-box;">_</button>
+  </div>`;
 }
 
 // the list box's height: what you dragged it to, and 130px more while an editor is open
@@ -11007,9 +11086,10 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.2", items: [
+  { build: "2026-11-28.3", items: [
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Step back through earlier replies with the arrows. Kept on this device for the last 20 replies of each chat.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for.",
+    "New option, Lore & Notes only (top of Settings): turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs, for bots that aren't RPGs. Turn it off to get everything back.",
   ] },
   { build: "2026-11-15.8", items: [
     "New option, Show status in the top-left corner (Classic, System, Gray Fog; off by default): your current statuses, buffs, debuffs and timers as small icons styled to the skin, like the SAO overlay's status tiles. Tap them to show names and time left. Another option keeps them showing while the HUD is minimized.",
@@ -11559,45 +11639,47 @@ function saoSettingsHtml() {
     `<div class="rpg-sao-mrow toggle"><span>${label}</span>
       <button class="rpg-sao-switch${on ? " on" : ""}" id="${id}" aria-label="${escAttr(label)}"></button></div>`;
 
-  return row("rpg-sao-edit", "&#9998;", "Edit state")
-    + row("rpg-sao-remove", "&#10007;", "Remove character")
-    + row("rpg-sao-clear-npcs", "&#9634;", "Clear NPCs")
-    + row("rpg-sao-clear-enemies", "&#9634;", "Clear enemies")
-    + row("rpg-sao-clear-party", "&#9634;", "Clear party")
-    + row("rpg-sao-rescan", "&#8635;", "Rescan now")
-    + row("rpg-sao-diagnose", "!", "Parse diagnostics")
+  const rp = (html) => (uiSettings.loreOnly ? "" : html);   // RPG-only rows, hidden in Lore & Notes only
+  return toggle("rpg-sao-sw-loreonly", "Lore & Notes only", !!uiSettings.loreOnly)
+    + rp(row("rpg-sao-edit", "&#9998;", "Edit state"))
+    + rp(row("rpg-sao-remove", "&#10007;", "Remove character"))
+    + rp(row("rpg-sao-clear-npcs", "&#9634;", "Clear NPCs"))
+    + rp(row("rpg-sao-clear-enemies", "&#9634;", "Clear enemies"))
+    + rp(row("rpg-sao-clear-party", "&#9634;", "Clear party"))
+    + rp(row("rpg-sao-rescan", "&#8635;", "Rescan now"))
+    + rp(row("rpg-sao-diagnose", "!", "Parse diagnostics"))
     + row("rpg-sao-help", "?", saoHelpOpen === true ? "Hide help" : "What these do")
     + row("rpg-sao-whatsnew", "\u2726", saoHelpOpen === "log" ? "Hide what's new" : `What's new${changelogUnseen() ? " \u2022" : ""}`)
     + row("rpg-sao-move", "\u2725", "Move HUD pieces")
     + row("rpg-sao-transfer", "\u21C4", "Transfer settings")
     + row("rpg-sao-reset", "\u21BA", "Reset settings")
     + row("rpg-sao-layoutrep", "\u2316", saoHelpOpen === "layout" ? "Hide layout report" : "Layout report")
-    + row("rpg-sao-insert", "&#8595;", "Insert state")
-    + row("rpg-sao-remind", "&#9993;", "Remind state")
-    + toggle("rpg-sao-sw-alerts", "Change alerts", !!uiSettings.changeAlerts)
-    + toggle("rpg-sao-sw-ignorecounts", "Ignore amount changes", uiSettings.ignoreCountChanges !== false)
+    + rp(row("rpg-sao-insert", "&#8595;", "Insert state"))
+    + rp(row("rpg-sao-remind", "&#9993;", "Remind state"))
+    + rp(toggle("rpg-sao-sw-alerts", "Change alerts", !!uiSettings.changeAlerts))
+    + rp(toggle("rpg-sao-sw-ignorecounts", "Ignore amount changes", uiSettings.ignoreCountChanges !== false))
     + `<div class="rpg-sao-mrow toggle"><span title="How long the HUD's pop-up messages stay, in seconds. 0 keeps them until you tap them.">Toast seconds</span>
         <input id="rpg-sao-toastsecs" type="number" min="0" max="120" step="1" value="${Math.max(0, Math.min(120, Number(uiSettings.toastSeconds ?? 8)))}"></div>`
-    + toggle("rpg-sao-sw-inject", "Auto-inject", !!autoInjectState)
-    + toggle("rpg-sao-sw-ooc", "Note edits for AI", uiSettings.oocEditNotes !== false)
-    + toggle("rpg-sao-sw-restore", "Restore lost descriptions", !!uiSettings.restoreLostDesc)
-    + toggle("rpg-sao-sw-addwd", "Add weekdays", uiSettings.addWeekdays !== false)
-    + toggle("rpg-sao-sw-weekday", "Fix weekdays", uiSettings.fixWeekdays !== false)
-    + `<div class="rpg-sao-mrow toggle"><span title="How times are shown. 12- and 24-hour times in the story are both understood either way.">Clock</span>
-        <select id="rpg-sao-clockfmt">${clockFormatOptions()}</select></div>`
-    + `<div class="rpg-sao-mrow toggle"><span title="Editing Items, Skills, Passives or meters also rewrites this many earlier replies">Edits rewrite past replies</span>
-        <input id="rpg-sao-edithist" type="number" min="0" max="20" step="1" value="${Math.max(0, Math.min(20, parseInt(uiSettings.listEditHistory, 10) || 0))}"></div>`
-    + toggle("rpg-sao-sw-bars", "Keep bars when minimised", !!uiSettings.barsOnMin)
+    + rp(toggle("rpg-sao-sw-inject", "Auto-inject", !!autoInjectState))
+    + rp(toggle("rpg-sao-sw-ooc", "Note edits for AI", uiSettings.oocEditNotes !== false))
+    + rp(toggle("rpg-sao-sw-restore", "Restore lost descriptions", !!uiSettings.restoreLostDesc))
+    + rp(toggle("rpg-sao-sw-addwd", "Add weekdays", uiSettings.addWeekdays !== false))
+    + rp(toggle("rpg-sao-sw-weekday", "Fix weekdays", uiSettings.fixWeekdays !== false))
+    + rp(`<div class="rpg-sao-mrow toggle"><span title="How times are shown. 12- and 24-hour times in the story are both understood either way.">Clock</span>
+        <select id="rpg-sao-clockfmt">${clockFormatOptions()}</select></div>`)
+    + rp(`<div class="rpg-sao-mrow toggle"><span title="Editing Items, Skills, Passives or meters also rewrites this many earlier replies">Edits rewrite past replies</span>
+        <input id="rpg-sao-edithist" type="number" min="0" max="20" step="1" value="${Math.max(0, Math.min(20, parseInt(uiSettings.listEditHistory, 10) || 0))}"></div>`)
+    + rp(toggle("rpg-sao-sw-bars", "Keep bars when minimised", !!uiSettings.barsOnMin))
     + toggle("rpg-sao-sw-shadow", "Text shadow", !!uiSettings.saoTextShadow)
     + toggle("rpg-sao-sw-backing", "Text backing", !!uiSettings.saoTextBacking)
     + toggle("rpg-sao-sw-anim", "Animations", uiSettings.saoAnimate !== false)
-    + toggle("rpg-sao-sw-autobond", "Auto-add bonds", !!uiSettings.autoAddBonds)
-    + toggle("rpg-sao-sw-blockbond", "Block removed bonds", uiSettings.blockRemovedBonds !== false)
-    + (bondBlocklist.size
+    + rp(toggle("rpg-sao-sw-autobond", "Auto-add bonds", !!uiSettings.autoAddBonds))
+    + rp(toggle("rpg-sao-sw-blockbond", "Block removed bonds", uiSettings.blockRemovedBonds !== false))
+    + (bondBlocklist.size && !uiSettings.loreOnly
         ? row("rpg-sao-unblock", "&#8635;", `Unblock all ${bondBlocklist.size} bond${bondBlocklist.size === 1 ? "" : "s"}`)
           + (() => { const n = blockedBondsInHistory(); return n ? row("rpg-sao-blocked-scrub", "&#10007;", `Remove them from ${n} earlier repl${n === 1 ? "y" : "ies"}`) : ""; })()
           + row("rpg-sao-blocked-toggle", blockedBondsOpen ? "&#9662;" : "&#9656;", blockedBondsOpen ? "Hide blocked names" : "Show blocked names") : "")
-    + (!bondBlocklist.size || !blockedBondsOpen ? "" : (() => {
+    + (!bondBlocklist.size || !blockedBondsOpen || uiSettings.loreOnly ? "" : (() => {
         const rows = blockedBondsShown();
         return (bondBlocklist.size >= BLOCKED_SEARCH_AT
             ? `<div class="rpg-sao-mrow toggle"><input type="search" id="rpg-sao-blocked-search" placeholder="Search names" value="${escAttr(blockedBondsQuery)}" style="width:100%"></div>` : "")
@@ -11690,8 +11772,10 @@ function renderSaoSkin() {
 
   saoEnsureWebFont();
 
-  let latest = { status: "nochat", label: "", detail: "" };
-  try { latest = updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {}
+  const LO = !!uiSettings.loreOnly;
+  if (LO && saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null;
+  let latest = { status: "nochat", label: LO ? "Lore & Notes" : "", detail: "" };
+  if (!LO) { try { latest = updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {} }
 
   container.style.cssText = `position:fixed; top:0; left:0; right:0; bottom:auto;
     height:100vh; height:100svh; z-index:9999; pointer-events:none;
@@ -11839,10 +11923,10 @@ function renderSaoSkin() {
 
     // --- orbs ---
     const orbs = `<div class="rpg-sao-col"><div class="rpg-sao-colinner" data-drag="col" data-drag-box="col">` +
-      (saoMin ? "" : SAO_TABS.map((t, i) =>
+      (saoMin ? "" : saoTabsShown().map((t, i) =>
         `<button class="rpg-sao-orb${saoPanel === t.id ? " on" : ""}" data-tab="${t.id}"
           style="animation-delay:${i * 45}ms" title="${escAttr(t.label)}">${t.icon}</button>`
-      ).join("") + `<div class="rpg-sao-rule" style="animation-delay:${SAO_TABS.length * 45}ms"></div>`) +
+      ).join("") + `<div class="rpg-sao-rule" style="animation-delay:${saoTabsShown().length * 45}ms"></div>`) +
       (latest.status === "invalid"
         ? `<button class="rpg-sao-orb diag" id="rpg-sao-diag" title="Show the parse error">!</button>` : "") +
       `<button class="rpg-sao-orb min" id="rpg-sao-min" title="${escAttr(latest.label || "Toggle HUD")}">
@@ -11874,7 +11958,7 @@ function renderSaoSkin() {
 
     // --- clock ---
     const t = rpgState.world_time || {};
-    const clockHtml = saoMin ? "" : `<div class="rpg-sao-clockwrap" data-drag="clock">
+    const clockHtml = saoMin || LO ? "" : `<div class="rpg-sao-clockwrap" data-drag="clock">
       ${saoTimersOpen ? `<div class="rpg-sao-timers" data-scroll-key="timers">${saoTimersHtml()}</div>` : ""}
       <button class="rpg-sao-clock" id="rpg-sao-clock">
         <span class="rpg-sao-dot ${saoIndicatorClass(latest.status)}"></span>
@@ -11885,6 +11969,7 @@ function renderSaoSkin() {
         </span></button></div>`;
 
     if (vitals) vitals += foesHtml + `</div>`;
+    if (LO) vitals = "";
     const layoutBar = saoLayoutMode
       ? `<div id="rpg-sao-layout-bar">Drag any outlined piece
           <button class="ghost${uiSettings.saoSnap !== false ? " on" : ""}" id="rpg-sao-layout-snap"
@@ -12119,6 +12204,7 @@ function saoBind() {
   // the embedded error panel closes itself via isErrorOpen, which this skin
   // doesn't use — its visibility is saoPanel, so close that instead
   bind("rpg-error-close", () => { isErrorOpen = false; saoPanel = null; renderRPG(); });
+  bind("rpg-sao-sw-loreonly", () => setLoreOnly(!uiSettings.loreOnly));
   bind("rpg-sao-edit", openEditorFromSettings);
   bind("rpg-sao-remove", removeActiveCharacter);
   bind("rpg-sao-clear-npcs", (e) => clearArray("npc", e));
@@ -13588,6 +13674,7 @@ const checkMessage = async (manual = false) => {
     loadBondBlocklist(chatKey);       // also loads who auto-add has added in this chat
   }
   renderRPG();
+  if (uiSettings.loreOnly) return;    // Lore & Notes only: replies aren't read for a state block
 
   const rawBlock = findLatestRpgBlock(chat);
   if (!rawBlock) {
@@ -13645,7 +13732,7 @@ import { eventSource, event_types } from '../../../../script.js';
 
 // --- PROMPT INJECTION (Toggleable Interceptor) ---
 eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, (payload) => {
-    if (!autoInjectState || !rpgState || Object.keys(rpgState).length === 0) return;
+    if (uiSettings.loreOnly || !autoInjectState || !rpgState || Object.keys(rpgState).length === 0) return;
 
     const pipeString = buildPipeString(rpgState);
 
@@ -13681,7 +13768,7 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
     }
     // small delay: some events fire before chat[] is updated
     setTimeout(() => {
-      if (name === "MESSAGE_RECEIVED") { try { if (scrubBlockedFromLatest()) invalidateHistoryMemory(); } catch {} }
+      if (name === "MESSAGE_RECEIVED" && !uiSettings.loreOnly) { try { if (scrubBlockedFromLatest()) invalidateHistoryMemory(); } catch {} }
       checkMessage();
     }, 150);
   });
