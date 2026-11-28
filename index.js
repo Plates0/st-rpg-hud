@@ -522,7 +522,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.1";
+const HUD_BUILD = "2026-11-28.2";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -5519,10 +5519,16 @@ function setSkin(name) {
 }
 
 function renderRPG() {
-  if ((uiSettings.skin || "classic") === "sao") { try { renderStatusCorner(); } catch {} return renderSaoSkin(); }
+  if ((uiSettings.skin || "classic") === "sao") {
+    const o = renderSaoSkin();
+    try { renderStatusCorner(); } catch {}
+    try { renderLoreFull(); } catch (e) { console.warn("RPG HUD: lore full screen failed", e); }
+    return o;
+  }
   const out = renderClassicSkin();
   try { fitHudToScreen(); } catch (e) { console.warn("RPG HUD: fit to screen failed", e); }
   try { renderStatusCorner(); } catch (e) { console.warn("RPG HUD: status corner failed", e); }
+  try { renderLoreFull(); } catch (e) { console.warn("RPG HUD: lore full screen failed", e); }
   return out;
 }
 
@@ -7563,9 +7569,9 @@ const LORE_SEARCH_AT = 10;
 let loreSel = null;                // id of the record on show; null = the newest
 let loreView = "chain";            // "chain" | "books"
 let loreQuery = "";
-let loreGen = null;                // the generation in progress: { type, t }
+let loreFull = false;              // the Lore view opened full screen
+let loreGen = null;                // the generation in progress: { type, t, recId }
 let loreScan = null;               // scan steps of the scan in progress
-const lorePending = [];            // finished scans not yet tied to a reply
 let loreWi = null;                 // SillyTavern's world-info module, for its scan settings
 try { import("../../../world-info.js").then((m) => { loreWi = m; }).catch(() => {}); } catch {}
 
@@ -7652,7 +7658,7 @@ function loreOtherText(e) {
 // Work out why each activated entry got in. steps: [{ loop, ids:[...] }] from
 // SillyTavern, when it reported them; without them, chat matches come first
 // and recursion is followed outwards level by level.
-function loreAnalyse(entries, scan) {
+function loreAnalyse(entries, scan, stickyLeft = new Map()) {
   const byId = new Map(entries.map((e) => [loreId(e), e]));
   const loopOf = new Map();
   (scan?.steps || []).forEach((s) => s.ids.forEach((id) => { if (!loopOf.has(id)) loopOf.set(id, s.loop); }));
@@ -7665,10 +7671,11 @@ function loreAnalyse(entries, scan) {
     const r = { id, w: e.world, uid: e.uid, title: loreTitle(e), loop: loopOf.get(id) ?? null,
       keys: (e.key || []).slice(0, 8), sec: (e.keysecondary || []).slice(0, 6),
       text: String(e.content ?? "").slice(0, LORE_PREVIEW), len: String(e.content ?? "").length,
-      norec: !!e.preventRecursion, how: "", key: "", from: [] };
+      norec: !!e.preventRecursion, how: "", key: "", from: [],
+      stk: stickyLeft.has(id) ? stickyLeft.get(id) : null, stkN: Number(e.sticky) || 0 };
     out.set(id, r);
     if (e.constant) { r.how = "const"; return; }
-    if (sticky.has(id)) { r.how = "sticky"; return; }
+    if (sticky.has(id) || stickyLeft.old?.has(id)) { r.how = "sticky"; return; }
     if ((e.decorators || []).includes("@@activate")) { r.how = "forced"; return; }
     // on the first step (or, with no steps reported, unless it waits for recursion) look in the chat
     if (r.loop === null ? !e.delayUntilRecursion : r.loop === 1) {
@@ -7737,15 +7744,34 @@ loreOn("WORLDINFO_SCAN_DONE", (args) => {
   const now = [...(args?.activated?.entries?.keys?.() || [])].filter((id) => !done.has(id));
   loreScan.steps.push({ loop, ids: now });
 });
+// How many more messages each sticky entry stays on. SillyTavern keeps
+// { start, end } per entry in the chat's metadata, counted in scanned
+// messages (a swipe leaves out the message being swiped).
+function loreStickyLeft(list, type) {
+  const out = new Map();
+  out.old = new Set();
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const st = ctx?.chatMetadata?.timedWorldInfo?.sticky;
+  if (!st || typeof st !== "object") return out;
+  const len = (ctx?.chat || []).filter((m) => m && !m.is_system).length - (type === "swipe" ? 1 : 0);
+  list.forEach((e) => {
+    const eff = st[loreId(e)];
+    if (eff && Number.isFinite(Number(eff.end))) {
+      out.set(loreId(e), Math.max(0, Number(eff.end) - len));
+      if (Number(eff.start) < len) out.old.add(loreId(e));    // set on an earlier message: it's on because it's sticky
+    }
+  });
+  return out;
+}
 loreOn("WORLD_INFO_ACTIVATED", (entries) => {
   if (!loreGen) return;                     // not a real generation (a dry run, a token count)
   const list = Array.isArray(entries) ? entries : [];
   const scan = loreScan;
   const rec = {
     id: `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
-    t: Date.now(), type: loreGen.type, mes: null, swipe: null,
+    t: Date.now(), type: loreGen.type, mes: null, swipe: null, live: true,
     steps: scan ? scan.steps.filter((s) => s.ids.length).length : null,
-    entries: loreAnalyse(list, scan),
+    entries: loreAnalyse(list, scan, loreStickyLeft(list, loreGen.type)),
     skipped: [],
   };
   if (scan) {
@@ -7755,9 +7781,14 @@ loreOn("WORLD_INFO_ACTIVATED", (entries) => {
       rec.skipped.push({ id, w: c.e.world, uid: c.e.uid, title: loreTitle(c.e), why: c.ok ? "budget" : "chance" });
     });
   }
-  lorePending.push(rec);
+  // shown straight away, while the reply is still being written
+  loreGen.recId = rec.id;
   loreScan = null;
+  loreSaveRecord(rec);
+  loreSel = null;
+  loreRefresh();
 });
+function loreRefresh() { if (activeTab === "lore" || saoPanel === "lore" || loreFull) { try { renderRPG(); } catch {} } }
 // a reply arrived: the scan before it was for this reply
 loreOn("MESSAGE_RECEIVED", (mesId, type) => {
   if (!loreGen) return;
@@ -7767,27 +7798,31 @@ loreOn("MESSAGE_RECEIVED", (mesId, type) => {
   let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
   const id = Number(mesId);
   const msg = ctx?.chat?.[id];
-  const rec = lorePending.pop() || { id: `l${Date.now().toString(36)}`, t: Date.now(), type: gen.type, entries: [], skipped: [], steps: 0 };
-  lorePending.length = 0;
+  const rec = (gen.recId && loreRecords().find((r) => r.id === gen.recId))
+    || { id: `l${Date.now().toString(36)}`, t: Date.now(), type: gen.type, entries: [], skipped: [], steps: 0 };
+  rec.live = false;
   rec.mes = Number.isFinite(id) ? id : null;
   rec.swipe = Number.isFinite(msg?.swipe_id) ? msg.swipe_id : null;
   rec.name = msg?.name || "";
   loreSaveRecord(rec);
-  loreSel = null;
-  if (activeTab === "lore" || saoPanel === "lore") renderRPG();
+  if (!loreSel || loreSel === rec.id) loreSel = null;
+  loreRefresh();
 });
 // background and impersonate generations never send MESSAGE_RECEIVED: keep their record when they end
 ["GENERATION_ENDED", "GENERATION_STOPPED"].forEach((n) => loreOn(n, () => {
+  const gen = loreGen;
   setTimeout(() => {
-    if (!loreGen || !lorePending.length) return;
-    const rec = lorePending.pop(); lorePending.length = 0;
-    rec.mes = null; rec.bg = loreGen.type;
+    if (!gen || loreGen !== gen) return;    // the reply arrived, or another generation began
     loreGen = null;
+    const rec = gen.recId && loreRecords().find((r) => r.id === gen.recId);
+    if (!rec) return;
+    rec.live = false; rec.mes = null;
+    rec.bg = gen.type === "quiet" || gen.type === "impersonate" ? gen.type : "stopped";
     loreSaveRecord(rec);
-    if (activeTab === "lore" || saoPanel === "lore") renderRPG();
+    loreRefresh();
   }, 400);
 }));
-loreOn("CHAT_CHANGED", () => { loreSel = null; loreQuery = ""; lorePending.length = 0; loreGen = null; });
+loreOn("CHAT_CHANGED", () => { loreSel = null; loreQuery = ""; loreGen = null; });
 
 // ---- the tab ----
 const LORE_HOW = {
@@ -7802,7 +7837,8 @@ const LORE_HOW = {
 };
 function loreRecLabel(r) {
   const when = (() => { try { return new Date(r.t).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }); } catch { return ""; } })();
-  if (r.mes === null || r.mes === undefined) return `${r.bg === "impersonate" ? "Impersonate" : r.bg === "quiet" ? "Background generation" : "Generation"} · ${when}`;
+  if (r.live) return `Sending… · ${when}`;
+  if (r.mes === null || r.mes === undefined) return `${r.bg === "impersonate" ? "Impersonate" : r.bg === "quiet" ? "Background generation" : r.bg === "stopped" ? "No reply (stopped or failed)" : "Generation"} · ${when}`;
   return `Message #${r.mes}${r.swipe ? ` · swipe ${r.swipe + 1}` : ""} · ${when}`;
 }
 function loreReason(r, byId) {
@@ -7813,7 +7849,19 @@ function loreReason(r, byId) {
   }
   if (r.how === "chat") return `“${escHtml(r.key)}” in the chat`;
   if (r.how === "card") return `“${escHtml(r.key)}” in ${escHtml(r.where || "the card")}`;
+  if (r.how === "sticky") return r.stk === null ? "Still active from an earlier message" : `Still active from an earlier message · ${loreLeft(r.stk)}`;
   return escHtml(LORE_HOW[r.how]?.tip || "");
+}
+const loreLeft = (n) => n > 0 ? `${n} more message${n === 1 ? "" : "s"}` : "ends after this one";
+function loreTags(r) {
+  const how = LORE_HOW[r.how] || LORE_HOW.ext;
+  const main = r.how === "sticky" && r.stk !== null
+    ? `<span class="tag sticky" title="${escAttr(`${how.tip}: ${loreLeft(r.stk)}`)}">Sticky · ${r.stk}</span>`
+    : `<span class="tag ${r.how}" title="${escAttr(how.tip)}">${how.tag}</span>`;
+  // newly in by keyword, and set to stay on afterwards
+  const also = r.how !== "sticky" && r.stk !== null
+    ? `<span class="tag sticky" title="${escAttr(`Sticky: stays on for ${loreLeft(r.stk)}`)}">Sticky · ${r.stk}</span>` : "";
+  return `<span class="tags">${main}${also}</span>`;
 }
 function loreRow(r, byId, kids, depth) {
   const how = LORE_HOW[r.how] || LORE_HOW.ext;
@@ -7824,20 +7872,30 @@ function loreRow(r, byId, kids, depth) {
   const set_ = set.length ? `<div class="m">Set off: ${set.map((c) => escHtml(c.title)).join(", ")}</div>` : "";
   const hay = `${r.title}\n${r.w}\n${(r.keys || []).join(" ")}`.toLowerCase();
   return `<details class="rpg-lore-row${depth ? " kid" : ""}" data-text="${escAttr(hay)}" style="--d:${depth}">
-    <summary><span class="tag ${r.how}" title="${escAttr(how.tip)}">${how.tag}</span><span class="t">${escHtml(r.title)}</span><span class="why">${loreReason(r, byId)}</span></summary>
+    <summary>${loreTags(r)}<span class="t">${escHtml(r.title)}</span><span class="why">${loreReason(r, byId)}</span></summary>
     <div class="rpg-lore-more">
       <div class="m">${escHtml(r.w || "")} · entry ${escHtml(String(r.uid))}${r.loop ? ` · step ${r.loop}` : ""}${r.norec ? " · its text doesn't trigger others" : ""}</div>
+      ${r.stk !== null ? `<div class="m">Sticky${r.stkN ? ` (${r.stkN} message${r.stkN === 1 ? "" : "s"})` : ""}: ${r.how === "sticky" ? "stays on for" : "now stays on for"} ${loreLeft(r.stk)}</div>` : ""}
       ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
       ${alsoFrom}${set_}
       ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
-      ${r.len > (r.text || "").length ? `<button class="rpg-lore-full" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}">Show full text</button>` : ""}
+      <div class="rpg-lore-acts">
+        ${r.len > (r.text || "").length ? `<button class="rpg-lore-fulltext" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}">Show full text</button>` : ""}
+        <button class="rpg-lore-open" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}" data-title="${escAttr(r.title)}">Open in lorebook</button>
+      </div>
     </div>
   </details>`;
 }
-function loreHtml() {
+function loreHtml(inFull = false) {
+  if (loreFull && !inFull) {
+    return `<div class="rpg-lore"><p class="rpg-notes-empty">Lore is open full screen.</p><div class="rpg-notes-row"><button id="rpg-lore-fs">Close full screen</button></div></div>`;
+  }
+  const fsBtn = `<button id="rpg-lore-fs" title="${loreFull ? "Close full screen" : "Full screen"}" aria-label="${loreFull ? "Close full screen" : "Full screen"}">${loreFull
+    ? `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`
+    : `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`}</button>`;
   const recs = loreRecords();
   if (!recs.length) {
-    return `<div class="rpg-lore"><p class="rpg-notes-empty">No lorebook activity recorded in this chat yet. Send a message or swipe, and the entries that went into the reply show up here, with what triggered each one.</p></div>`;
+    return `<div class="rpg-lore">${inFull ? `<div class="rpg-notes-row top"><span class="rpg-lore-which">Lore</span>${fsBtn}</div>` : ""}<p class="rpg-notes-empty">No lorebook activity recorded in this chat yet. Send a message or swipe, and the entries that go into it show up here as soon as you send, with what triggered each one.</p>${inFull ? "" : `<div class="rpg-notes-row">${fsBtn}</div>`}</div>`;
   }
   const at = Math.max(0, loreSel ? recs.findIndex((r) => r.id === loreSel) : 0);
   const rec = recs[at];
@@ -7874,6 +7932,7 @@ function loreHtml() {
       <button id="rpg-lore-older" ${at >= recs.length - 1 ? "disabled" : ""} title="Older">‹</button>
       <span class="rpg-lore-which">${escHtml(loreRecLabel(rec))}</span>
       <button id="rpg-lore-newer" ${at <= 0 ? "disabled" : ""} title="Newer">›</button>
+      ${fsBtn}
     </div>
     <div class="rpg-notes-row top">
       <span class="rpg-notes-seg">
@@ -7881,7 +7940,7 @@ function loreHtml() {
       </span>
       ${rec.mes !== null && rec.mes !== undefined ? `<button id="rpg-lore-goto">Go to message</button>` : ""}
     </div>
-    <div class="rpg-notes-meta">${escHtml(sum)}</div>
+    <div class="rpg-notes-meta">${escHtml(sum)}${rec.live ? " · the reply is still being written" : ""}</div>
     ${rec.entries.length >= LORE_SEARCH_AT ? `<input type="search" id="rpg-lore-search" class="rpg-note-in" placeholder="Search entries, books, keywords" value="${escAttr(loreQuery)}">` : ""}
     <div class="rpg-lore-list">${body}</div>
     <p class="rpg-notes-empty" id="rpg-lore-none" style="display:none">No entries match.</p>
@@ -7904,9 +7963,11 @@ function bindLore(root) {
   });
   root.querySelectorAll("[data-lore-view]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreView = b.dataset.loreView; renderRPG(); });
   root.querySelectorAll(".rpg-lore summary").forEach((s) => s.addEventListener("click", (e) => e.stopPropagation()));
-  root.querySelectorAll(".rpg-lore-full").forEach((b) => b.onclick = async (e) => {
+  btn("#rpg-lore-fs", () => { loreFull = !loreFull; renderRPG(); });
+  root.querySelectorAll(".rpg-lore-open").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreOpenEntry(b.dataset.w, b.dataset.uid, b.dataset.title); });
+  root.querySelectorAll(".rpg-lore-fulltext").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
-    const box = b.previousElementSibling;
+    const box = b.closest(".rpg-lore-more")?.querySelector(".x");
     b.disabled = true; b.textContent = "Loading…";
     try {
       const data = await SillyTavern.getContext().loadWorldInfo(b.dataset.w);
@@ -7933,6 +7994,68 @@ function bindLore(root) {
     if (loreQuery) apply();
   }
 }
+
+// Open SillyTavern's lorebook editor at this entry: open the book, find the
+// entry (searching for it if it's on another page), unfold it and flash it.
+const loreWait = (fn, ms) => new Promise((res) => {
+  const t0 = Date.now();
+  const tick = () => { const v = fn(); if (v || Date.now() - t0 > ms) res(v || null); else setTimeout(tick, 120); };
+  tick();
+});
+async function loreOpenEntry(world, uid, title) {
+  const jq = window.jQuery;
+  if (loreFull) { loreFull = false; renderRPG(); }
+  try {
+    if (typeof loreWi?.openWorldInfoEditor === "function") loreWi.openWorldInfoEditor(world);
+    else if (jq) {
+      if (!jq("#WorldInfo").is(":visible")) jq("#WIDrawerIcon").trigger("click");
+      const sel = document.getElementById("world_editor_select");
+      const opt = sel && [...sel.options].find((o) => o.textContent.trim() === world);
+      if (opt) { sel.value = opt.value; jq(sel).trigger("change"); }
+    }
+  } catch (err) { console.warn("RPG HUD: couldn't open the lorebook", err); }
+  const q = `#world_popup_entries_list .world_entry[uid="${String(uid).replace(/"/g, "")}"]`;
+  await new Promise((r) => setTimeout(r, 350));          // let the book's page render
+  await loreWait(() => document.querySelector("#world_popup_entries_list .world_entry"), 2500);
+  let el = await loreWait(() => document.querySelector(q), 400);
+  if (!el) {
+    // on another page of the book: search for it
+    const se = document.getElementById("world_info_search");
+    if (se) { se.value = title || ""; se.dispatchEvent(new Event("input", { bubbles: true })); try { jq?.(se).trigger("input"); } catch {} }
+    el = await loreWait(() => document.querySelector(q), 3000);
+  }
+  if (!el) { if (window.toastr) hudToast.info(`Couldn't find "${title}" in ${world}. It may have been moved or deleted.`); return; }
+  const body = el.querySelector(".inline-drawer-content");
+  if (body && getComputedStyle(body).display === "none") (el.querySelector(".inline-drawer-toggle") || el.querySelector(".inline-drawer-icon"))?.click();
+  el.scrollIntoView({ behavior: "smooth", block: "start" });
+  el.classList.add("rpg-lore-flash");
+  setTimeout(() => el.classList.remove("rpg-lore-flash"), 1800);
+}
+
+// the full-screen Lore view, styled after the current skin
+function renderLoreFull() {
+  let el = document.getElementById("rpg-lore-full");
+  if (!loreFull) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "rpg-lore-full";
+    ["click", "pointerdown", "touchstart", "keydown"].forEach((ev) => el.addEventListener(ev, (e) => e.stopPropagation()));
+    document.body.appendChild(el);
+  }
+  const skin = uiSettings.skin || "classic";
+  const kind = skin === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic";
+  el.className = kind;
+  const src = (skin === "sao" && document.querySelector(".rpg-sao-panel")) || document.getElementById("rpg-hud-container");
+  let font = "";
+  try { font = src ? getComputedStyle(src).fontFamily : ""; } catch {}
+  el.style.fontFamily = font || (kind === "classic" ? (uiSettings.fontFamily || "'Courier New', Courier, monospace") : sysFontStack());
+  const keep = el.querySelector(".rpg-lore-fs-body")?.scrollTop || 0;
+  el.innerHTML = `<div class="rpg-lore-fs-body">${loreHtml(true)}</div>`;
+  const body = el.querySelector(".rpg-lore-fs-body");
+  if (body) body.scrollTop = keep;
+  bindLore(el);
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && loreFull) { loreFull = false; try { renderRPG(); } catch {} } }, true);
 
 const LORE_CSS = `
 .rpg-lore{display:flex; flex-direction:column; gap:5px}
@@ -7963,10 +8086,33 @@ const LORE_CSS = `
 .rpg-lore-skip > summary{cursor:pointer; opacity:.75; font-size:.9em; margin-top:4px}
 .rpg-lore-skip .m{margin:2px 0 0 10px}
 /* SAO's panel is light: deeper tag colours */
-.rpg-sao-panel .rpg-lore .tag.chat{color:#1d6fb8} .rpg-sao-panel .rpg-lore .tag.rec{color:#7046c8} .rpg-sao-panel .rpg-lore .tag.const{color:#666}
-.rpg-sao-panel .rpg-lore .tag.sticky{color:#b26b00} .rpg-sao-panel .rpg-lore .tag.card{color:#1f8a4c} .rpg-sao-panel .rpg-lore .tag.forced,.rpg-sao-panel .rpg-lore .tag.vector,.rpg-sao-panel .rpg-lore .tag.ext{color:#c43c3c}
-.rpg-sao-panel .rpg-lore-row.kid{border-left-color:rgba(112,70,200,.55)}
-.rpg-sao-panel .rpg-lore .x{background:rgba(0,0,0,.06)}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.chat{color:#1d6fb8} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.rec{color:#7046c8} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.const{color:#666}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.sticky{color:#b26b00} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.card{color:#1f8a4c}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore :is(.tag.forced,.tag.vector,.tag.ext){color:#c43c3c}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-row.kid{border-left-color:rgba(112,70,200,.55)}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .x{background:rgba(0,0,0,.06)}
+.rpg-lore .tags{display:inline-flex; gap:3px; align-items:center}
+.rpg-lore-acts{display:flex; flex-wrap:wrap; gap:5px}
+.rpg-lore-acts button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
+#rpg-lore-fs{display:inline-grid; place-items:center; min-width:26px}
+.rpg-lore-flash{outline:2px solid #ffd54f !important; outline-offset:2px; transition:outline-color 1.6s}
+
+/* full screen */
+#rpg-lore-full{position:fixed; inset:0; z-index:10050; display:flex; justify-content:center; box-sizing:border-box;
+  padding:max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  font-size:15px; line-height:1.35; backdrop-filter:blur(3px); -webkit-backdrop-filter:blur(3px)}
+#rpg-lore-full .rpg-lore-fs-body{width:100%; max-width:900px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch;
+  padding:12px 14px 24px; box-sizing:border-box; border-radius:4px}
+#rpg-lore-full .rpg-lore .rpg-notes-row.top > button, #rpg-lore-full .rpg-notes-seg button{padding:4px 11px}
+#rpg-lore-full .rpg-lore .x{max-height:none}
+#rpg-lore-full.classic{background:rgba(0,0,0,.6)}
+#rpg-lore-full.classic .rpg-lore-fs-body{background:#0d0d0d; color:#ddd; border:2px solid #C0A040}
+#rpg-lore-full.system{background:rgba(2,6,14,.6)}
+#rpg-lore-full.system .rpg-lore-fs-body{background:rgba(5,12,24,.97); color:#dff1ff; border:1px solid rgba(143,208,255,.55); box-shadow:0 0 18px rgba(90,170,255,.35), inset 0 0 14px rgba(60,140,230,.15)}
+#rpg-lore-full.fog{background:rgba(8,8,10,.6)}
+#rpg-lore-full.fog .rpg-lore-fs-body{background:linear-gradient(180deg, #24252b, #15151a); color:#e6e6ec; border:1px solid rgba(205,208,218,.45); box-shadow:0 8px 30px rgba(0,0,0,.6)}
+#rpg-lore-full.sao{background:rgba(20,24,30,.45)}
+#rpg-lore-full.sao .rpg-lore-fs-body{background:#f1f0ee; color:#3b3b3b; border:1px solid #d8d6d2; box-shadow:0 8px 30px rgba(0,0,0,.35)}
 `;
 (() => { try { const st = document.createElement("style"); st.id = "rpg-lore-css"; st.textContent = LORE_CSS; document.head.appendChild(st); } catch {} })();
 
@@ -10861,8 +11007,9 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.1", items: [
+  { build: "2026-11-28.2", items: [
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Step back through earlier replies with the arrows. Kept on this device for the last 20 replies of each chat.",
+    "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for.",
   ] },
   { build: "2026-11-15.8", items: [
     "New option, Show status in the top-left corner (Classic, System, Gray Fog; off by default): your current statuses, buffs, debuffs and timers as small icons styled to the skin, like the SAO overlay's status tiles. Tap them to show names and time left. Another option keeps them showing while the HUD is minimized.",
