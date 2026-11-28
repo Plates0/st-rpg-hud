@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.22";
+const HUD_BUILD = "2026-11-28.23";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7732,6 +7732,8 @@ let loreView = "chain";            // "chain" | "books"
 let loreQuery = "";
 let loreFull = false;              // the Lore view opened full screen
 const loreFilter = new Set();      // which kinds to show (Chat, Recursion…); empty = all
+const loreFullCache = new Map();   // "book.uid" -> an entry's full text, once loaded
+const loreFullOpen = new Set();    // entries showing their full text
 let loreGen = null;                // the generation in progress: { type, t, recId }
 let loreScan = null;               // scan steps of the scan in progress
 let loreWi = null;                 // SillyTavern's world-info module, for its scan settings
@@ -8609,20 +8611,47 @@ function bindLore(root) {
   root.querySelectorAll(".rpg-lore-why").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openLoreReport(b.dataset.id); });
   btn("#rpg-lore-report", () => openLoreReport());
   root.querySelectorAll(".rpg-lore-open").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreOpenEntry(b.dataset.w, b.dataset.uid, b.dataset.title); });
+  // Show full text / Show less: the full text is loaded once, then the button
+  // swaps between it and the preview
   root.querySelectorAll(".rpg-lore-fulltext").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
     const box = b.closest(".rpg-lore-more")?.querySelector(".x");
-    b.disabled = true; b.textContent = "Loading…";
-    try {
-      const data = await SillyTavern.getContext().loadWorldInfo(b.dataset.w);
-      const ent = Object.values(data?.entries || {}).find((x) => String(x.uid) === b.dataset.uid);
-      if (!ent) throw new Error("gone");
-      if (box?.classList.contains("x")) box.textContent = String(ent.content ?? "");
-      b.remove();
-    } catch {
-      b.disabled = false; b.textContent = "Show full text";
-      if (window.toastr) hudToast.info("Couldn't load that entry. It may have been changed or deleted.");
+    if (!box) return;
+    const key = `${b.dataset.w}.${b.dataset.uid}`;
+    if (b.dataset.open === "1") {                         // back to the preview
+      box.textContent = box.dataset.preview ?? box.textContent;
+      b.dataset.open = ""; b.textContent = "Show full text";
+      loreFullOpen.delete(key);
+      return;
     }
+    if (box.dataset.preview === undefined) box.dataset.preview = box.textContent;
+    let full = loreFullCache.get(key);
+    if (full === undefined) {
+      b.disabled = true; b.textContent = "Loading…";
+      try {
+        const data = await SillyTavern.getContext().loadWorldInfo(b.dataset.w);
+        const ent = Object.values(data?.entries || {}).find((x) => String(x.uid) === b.dataset.uid);
+        if (!ent) throw new Error("gone");
+        full = String(ent.content ?? "");
+        loreFullCache.set(key, full);
+      } catch {
+        b.disabled = false; b.textContent = "Show full text";
+        if (window.toastr) hudToast.info("Couldn't load that entry. It may have been changed or deleted.");
+        return;
+      }
+      b.disabled = false;
+    }
+    box.textContent = full;
+    b.dataset.open = "1"; b.textContent = "Show less";
+    loreFullOpen.add(key);
+  });
+  // a redraw (a new reply, a filter) keeps the full text open where it was
+  root.querySelectorAll(".rpg-lore-fulltext").forEach((b) => {
+    const key = `${b.dataset.w}.${b.dataset.uid}`, full = loreFullCache.get(key);
+    const box = b.closest(".rpg-lore-more")?.querySelector(".x");
+    if (!box || full === undefined || !loreFullOpen.has(key)) return;
+    box.dataset.preview = box.textContent; box.textContent = full;
+    b.dataset.open = "1"; b.textContent = "Show less";
   });
   const se = $("#rpg-lore-search");
   if (se) {
@@ -11867,7 +11896,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.22", items: [
+  { build: "2026-11-28.23", items: [
     "Lore: filter chips under the summary, one per kind with its count (Chat, Recursion, Always, Sticky, Other…). Tap one to show only those entries, more to combine them, All to show everything.",
     "New option, Entry count when minimized (under Lore tab, on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in; tap it to open the HUD on the Lore tab.",
     "New option, Lore tab (top of Settings, on by default): turn it off and the Lore tab goes away and the HUD does no lorebook work at all when you send.",
