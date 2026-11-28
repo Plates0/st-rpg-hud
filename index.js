@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.12";
+const HUD_BUILD = "2026-11-28.15";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7952,11 +7952,33 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
   // the text of an entry from an earlier step.
   entries.forEach((e) => {
     const r = out.get(loreId(e));
-    if (!e.selective || !Array.isArray(e.keysecondary) || !["chat", "rec", "card"].includes(r.how)) return;
+    if (r.how === "chat" && r.key) {
+      const p = loreCompile(e).prim.find((x) => x.k === r.key);
+      if (p) r.keyMes = loreFindMes(p.test, Number(e.scanDepth ?? gDepth));
+    }
+    if (!Array.isArray(e.keysecondary) || !e.keysecondary.some((k) => String(k ?? "").trim())) return;
+    // SillyTavern only reads secondary keywords when the entry is "selective";
+    // an entry saved with that off (older or imported books) ignores them
+    if (!e.selective) { r.secOff = true; return; }
+    if (!["chat", "rec", "card"].includes(r.how)) { r.secNote = `not checked: it got in as ${(LORE_HOW[r.how] || LORE_HOW.ext).tag}`; return; }
     try { Object.assign(r, loreSecInfo(e, r, entries.filter((s) => loreId(s) !== r.id && !s.preventRecursion
       && (out.get(loreId(s)).loop ?? 1) < (r.loop ?? (r.how === "rec" ? 2 : 1))), text, gDepth)); } catch {}
   });
   return [...out.values()];
+}
+// the newest message, within the entry's scan depth, whose text has the keyword
+function loreFindMes(test, depth) {
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const chat = ctx?.chat || [];
+  const names = loreWi?.world_info_include_names ?? true;
+  let seen = 0;
+  for (let i = chat.length - 1; i >= 0 && seen < depth; i--) {
+    const m = chat[i];
+    if (!m || m.is_system) continue;
+    seen++;
+    if (test((names && m.name ? `${m.name}: ` : "") + String(m.mes ?? ""))) return i;
+  }
+  return null;
 }
 function loreSecInfo(e, r, sources, text, gDepth) {
   const keys = e.keysecondary.map(loreSub).filter(Boolean);
@@ -7971,7 +7993,8 @@ function loreSecInfo(e, r, sources, text, gDepth) {
     const s = sources.find((x) => t(text.get(loreId(x)) ?? String(x.content ?? "")));
     return s ? loreTitle(s) : null;
   });
-  const hits = keys.map((k, i) => (where[i] ? { k, at: where[i] } : null)).filter(Boolean);
+  const depth = Number(e.scanDepth ?? gDepth);
+  const hits = keys.map((k, i) => (where[i] ? { k, at: where[i], mes: where[i] === "the chat" ? loreFindMes(c.sec[i], depth) : null } : null)).filter(Boolean);
   const out = { secLogic: LORE_LOGIC[logic] || "AND ANY", secHits: hits };
   // NOT ANY / NOT ALL pass on what's missing
   if (logic === 1 || logic === 2) out.secMiss = keys.filter((k, i) => !where[i]);
@@ -8096,9 +8119,15 @@ function loreReportText(rec, onlyId = null) {
   rec.entries.filter((r) => !onlyId || r.id === onlyId).forEach((r) => {
     const how = (LORE_HOW[r.how] || LORE_HOW.ext).tag;
     const sec2 = r.secAt ? ` · secondary (${r.secLogic || "AND ANY"}) ${r.secAt}` : "";
-    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${sec2}` : r.how === "chat" ? `"${r.key}" in the chat${sec2}`
+    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${sec2}` : r.how === "chat" ? `"${r.key}" in the chat${Number.isInteger(r.keyMes) ? ` (message #${r.keyMes})` : ""}${sec2}`
       : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
     L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
+    if (r.sec?.length) {
+      const st = r.secOff ? "not used (selective is off)" : r.secNote ? r.secNote : r.secLogic
+        ? `${r.secLogic}: ${(r.secHits || []).map((h) => `"${h.k}" in ${h.at}${Number.isInteger(h.mes) ? ` (message #${h.mes})` : ""}`).join(", ") || (r.secMiss?.length ? `missing ${r.secMiss.map((k) => `"${k}"`).join(", ")}` : "none found")}`
+        : "no details (recorded by an older build)";
+      L.push(`   secondary [${r.sec.join(", ")}]: ${st}`);
+    }
     if (r.diag) {
       L.push(...loreDiagLines(r.diag));
       if (r.loop > 1) {
@@ -8326,6 +8355,8 @@ function loreRow(r, byId, kids, depth, bookColor = null) {
       ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
       ${alsoFrom}${set_}
       ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
+      ${r.secOff ? `<div class="m">Secondary keywords: not used. This entry is saved with "selective" off, so SillyTavern ignores them and the main keyword alone was enough.</div>` : ""}
+      ${r.secNote ? `<div class="m">Secondary keywords: ${escHtml(r.secNote)}</div>` : ""}
       ${r.secLogic ? `<div class="m">Secondary (${escHtml(r.secLogic)}): ${escHtml(
         r.secLogic === "AND ANY" || r.secLogic === "AND ALL"
           ? ((r.secHits || []).map((h) => `"${h.k}" in ${h.at}`).join(", ") || "none found")
@@ -8333,6 +8364,9 @@ function loreRow(r, byId, kids, depth, bookColor = null) {
           : (r.secMiss?.length ? `${r.secMiss.map((k) => `"${k}"`).join(", ")} ${r.secMiss.length === 1 ? "wasn't" : "weren't"} there` : "all were there"))}</div>` : r.secAt ? `<div class="m">Secondary keyword: ${escHtml(r.secAt)}</div>` : ""}
       ${r.diag ? `<div class="m">${escHtml(r.diag.notes?.[0] || "")}</div>` : ""}
       <div class="rpg-lore-acts">
+        ${Number.isInteger(r.keyMes) ? `<button class="rpg-lore-gomes" data-mes="${r.keyMes}" title="Go to the newest message with “${escAttr(r.key)}” (message #${r.keyMes})">Go to “${escHtml(r.key)}”</button>` : ""}
+        ${(r.secHits || []).filter((h) => Number.isInteger(h.mes) && (r.secLogic === "AND ANY" || r.secLogic === "AND ALL")).slice(0, 3).map((h) =>
+          `<button class="rpg-lore-gomes" data-mes="${h.mes}" title="Go to the newest message with “${escAttr(h.k)}” (message #${h.mes})">Go to “${escHtml(h.k)}”</button>`).join("")}
         ${r.how === "ext" || r.how === "vector" ? `<button class="rpg-lore-why" data-id="${escAttr(r.id)}">Why ${r.how === "vector" ? "Vector" : "Other"}?</button>` : ""}
         ${r.len > (r.text || "").length ? `<button class="rpg-lore-fulltext" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}">Show full text</button>` : ""}
         <button class="rpg-lore-open" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}" data-title="${escAttr(r.title)}">Open in lorebook</button>
@@ -8453,6 +8487,7 @@ function bindLore(root) {
   btn("#rpg-lore-newer", () => { if (recs[at - 1]) { loreSel = recs[at - 1].id; renderRPG(); } });
   btn("#rpg-lore-goto", () => {
     const m = recs[at]?.mes;
+    if (Number.isInteger(m)) { loreGoToMessage(m); return; }
     const el = document.querySelector(`#chat .mes[mesid="${m}"]`);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
     else if (window.toastr) hudToast.info("That message isn't loaded in the chat view.");
@@ -8460,6 +8495,7 @@ function bindLore(root) {
   root.querySelectorAll("[data-lore-view]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreView = b.dataset.loreView; renderRPG(); });
   root.querySelectorAll(".rpg-lore summary").forEach((s) => s.addEventListener("click", (e) => e.stopPropagation()));
   btn("#rpg-lore-fs", () => { loreFull = !loreFull; renderRPG(); });
+  root.querySelectorAll(".rpg-lore-gomes").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreGoToMessage(Number(b.dataset.mes)); });
   root.querySelectorAll(".rpg-lore-why").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openLoreReport(b.dataset.id); });
   btn("#rpg-lore-report", () => openLoreReport());
   root.querySelectorAll(".rpg-lore-open").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreOpenEntry(b.dataset.w, b.dataset.uid, b.dataset.title); });
@@ -8491,6 +8527,17 @@ function bindLore(root) {
     se.oninput = () => { loreQuery = se.value; apply(); };
     if (loreQuery) apply();
   }
+}
+
+// Scroll the chat to a message and flash it. In full screen the view closes
+// first, so the message can be seen.
+function loreGoToMessage(idx) {
+  const el = document.querySelector(`#chat .mes[mesid="${idx}"]`);
+  if (!el) { if (window.toastr) hudToast.info(`Message #${idx} isn't loaded in the chat view. Scroll up (or "Show more messages") and try again.`); return; }
+  if (loreFull) { loreFull = false; renderRPG(); }
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.add("rpg-lore-flash");
+  setTimeout(() => el.classList.remove("rpg-lore-flash"), 1800);
 }
 
 // Open SillyTavern's lorebook editor at this entry: open the book, find the
@@ -10033,7 +10080,10 @@ function hudBodyHeight() {
   return classicEditorOpen() ? h + 130 : h;
 }
 function classicEditorOpen() {
-  if (activeTab === "notes" || activeTab === "lore") return true;   // notes get the tall box, for writing; lore, for reading
+  if (activeTab === "notes") return true;          // notes get the tall box, for writing
+  // Lore keeps the box as you sized it (drag the edge to make it taller); in
+  // Lore & Notes only both tabs share the tall box, so switching doesn't jump
+  if (activeTab === "lore" && uiSettings.loreOnly) return true;
   return !!(saoListEdit && (LIST_TAB_KEYS[activeTab] === saoListEdit.key || (activeTab === "quests" && saoListEdit.key === "quests")))
     || (activeTab === "mastery" && Array.isArray(saoMasteryEdit));
 }
@@ -11603,7 +11653,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.12", items: [
+  { build: "2026-11-28.15", items: [
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
