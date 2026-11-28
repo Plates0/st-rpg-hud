@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.6";
+const HUD_BUILD = "2026-11-28.7";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7951,6 +7951,12 @@ function loreDiagnose(e, r, entries, gDepth) {
     older: olderHit(test),
     entries: others.filter((s) => test(String(s.content ?? ""))).map((s) => ({ t: loreTitle(s), norec: !!s.preventRecursion })).slice(0, 6),
     card: card.filter((p) => test(p.t)).map((p) => p.label),
+    // found only when case and word edges are ignored: a near miss that
+    // whole-word or case-sensitive matching would rule out
+    loose: loreRegex(k) ? [] : (() => {
+      const kl = k.toLowerCase(), hit = (t) => !test(t) && String(t).toLowerCase().includes(kl);
+      return [hit(chatText) ? "the scanned chat" : null, ...others.filter((s) => hit(String(s.content ?? ""))).map((s) => loreTitle(s))].filter(Boolean).slice(0, 4);
+    })(),
   }));
   const sec = (Array.isArray(e.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : []).map((k, i) => ({ k, chat: !!c.sec[i]?.(chatText) }));
   const cs = e.caseSensitive ?? loreWi?.world_info_case_sensitive ?? false;
@@ -7988,6 +7994,8 @@ function loreDiagnose(e, r, entries, gDepth) {
       : src.norec ? `"${viaEntry.k}" is in ${src.t}'s text, but that entry's text doesn't set off others.`
       : `"${viaEntry.k}" is in ${src.t}'s text, but not on a step before this one.`);
   }
+  const near = keys.find((x) => x.loose?.length);
+  if (near) notes.push(`"${near.k}" only turns up in ${near.loose[0]} as part of a longer word or in different capitals, which ${ww ? "whole-word" : ""}${ww && cs ? " and " : ""}${cs ? "case-sensitive" : ""}${!ww && !cs ? "the" : ""} matching rules out.`);
   const viaCard = keys.find((x) => x.card.length);
   if (viaCard) notes.push(`"${viaCard.k}" is in ${viaCard.card[0]}, but this entry isn't set to scan it.`);
   if (e.vectorized) notes.push("It's marked for vector search, which picks entries by meaning rather than keywords.");
@@ -8006,7 +8014,7 @@ function loreDiagLines(d, pad = "   ") {
   (d.keys || []).forEach((k) => {
     const where = [k.chat ? "in the scanned chat" : null, k.older !== null && k.older !== undefined ? `in message #${k.older} (beyond depth)` : null,
       k.entries?.length ? `in ${k.entries.map((x) => x.t).join(", ")}` : null, k.card?.length ? `in ${k.card.join(", ")}` : null].filter(Boolean);
-    L.push(`${pad}key ${k.re ? "(regex) " : ""}"${k.k}": ${where.length ? where.join("; ") : "not found anywhere the HUD looked"}`);
+    L.push(`${pad}key ${k.re ? "(regex) " : ""}"${k.k}": ${where.length ? where.join("; ") : "not found anywhere the HUD looked"}${k.loose?.length ? ` · near miss (inside a longer word / other capitals) in ${k.loose.join(", ")}` : ""}`);
   });
   if (d.sec?.length) L.push(`${pad}secondary (${d.logic}): ${d.sec.map((x) => `"${x.k}" ${x.chat ? "in chat" : "not in chat"}`).join(", ")}`);
   L.push(`${pad}scanned: ${d.msgs} message${d.msgs === 1 ? "" : "s"} (depth ${d.depth}), ${d.chars} characters · case-sensitive ${d.cs ? "on" : "off"} · whole words ${d.ww ? "on" : "off"}`);
@@ -8027,7 +8035,13 @@ function loreReportText(rec, onlyId = null) {
     const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"` : r.how === "chat" ? `"${r.key}" in the chat`
       : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
     L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
-    if (r.diag) L.push(...loreDiagLines(r.diag));
+    if (r.diag) {
+      L.push(...loreDiagLines(r.diag));
+      if (r.loop > 1) {
+        const before = rec.entries.filter((x) => x.loop && x.loop < r.loop && !x.norec).length;
+        L.push(`   earlier steps: ${before} entr${before === 1 ? "y" : "ies"} whose text could set it off`);
+      }
+    }
     else if ((r.how === "ext" || r.how === "vector") && !r.diag) L.push("   (recorded by an older build: no details kept)");
   });
   if (!onlyId && rec.skipped?.length) {
@@ -11494,7 +11508,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.6", items: [
+  { build: "2026-11-28.7", items: [
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
     "Faster, most of all in long chats and on phones and tablets: the HUD no longer re-styles the whole page (chat included) every time it redraws, a new reply is read and drawn once instead of several times, background pictures are handed to the browser once instead of on every redraw, the Log only works out the turns it shows, and SAO's bars are measured once per redraw. Nothing looks different.",
