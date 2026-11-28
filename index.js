@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.7";
+const HUD_BUILD = "2026-11-28.8";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7792,13 +7792,17 @@ function loreCompile(e) {
   return c;
 }
 // the first primary key of e found in text, if its secondary keys allow it
-function loreKeyIn(e, text) {
+// secText: where the secondary keywords are looked for. SillyTavern checks them
+// against everything it's scanning at that step (the chat, Author's Note and
+// the like, and in recursion every earlier entry's text), not only the text
+// the primary keyword was in.
+function loreKeyIn(e, text, secText = text) {
   if (!text) return null;
   const c = loreCompile(e);
   const hit = c.prim.find((p) => p.test(text))?.k;
   if (!hit) return null;
   if (!e.selective || !c.sec.length) return hit;
-  const m = c.sec.map((t) => t(text));
+  const m = c.sec.map((t) => t(secText || ""));
   const logic = e.selectiveLogic ?? 0;   // 0 AND ANY, 1 NOT ALL, 2 NOT ANY, 3 AND ALL
   const ok = logic === 0 ? m.some(Boolean) : logic === 1 ? !m.every(Boolean) : logic === 2 ? !m.some(Boolean) : m.every(Boolean);
   return ok ? hit : null;
@@ -7819,6 +7823,11 @@ function loreChatText(depth) {
   const text = out.join("\n");
   loreChatMemo?.set(depth, text);
   return text;
+}
+// what SillyTavern scans for an entry before any recursion: the chat up to its
+// depth, plus Author's Note / extension prompts and any card fields it scans
+function loreBase(e, gDepth) {
+  return [loreChatText(Number(e.scanDepth ?? gDepth)), ...loreOtherText(e).map((p) => p.t)].join("\n");
 }
 function loreOtherText(e) {
   let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
@@ -7863,7 +7872,7 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
     if ((e.decorators || []).includes("@@activate")) { r.how = "forced"; return; }
     // on the first step (or, with no steps reported, unless it waits for recursion) look in the chat
     if (r.loop === null ? !e.delayUntilRecursion : r.loop === 1) {
-      const k = loreKeyIn(e, loreChatText(Number(e.scanDepth ?? gDepth)));
+      const k = loreKeyIn(e, loreChatText(Number(e.scanDepth ?? gDepth)), loreBase(e, gDepth));
       if (k) { r.how = "chat"; r.key = k; r.loop = 1; return; }
     }
     pending.push(e);
@@ -7871,14 +7880,17 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
   // recursion: the entry's key turns up in the text of an entry that got in on an earlier step
   const text = new Map(entries.map((s) => [loreId(s), String(s.content ?? "")]));
   const canSource = (s) => !s.preventRecursion && out.get(loreId(s)).how;
+  // everything SillyTavern scans in a recursion step: the entry's base text plus the earlier entries' text
+  const recBuf = (e, cands) => [loreBase(e, gDepth), ...cands.filter((s) => loreId(s) !== loreId(e)).map((s) => text.get(loreId(s)))].join("\n");
   const resolve = (e, cands) => {
     const r = out.get(loreId(e));
     const from = [];
     let key = "";
+    const sec = recBuf(e, cands);
     cands.forEach((s) => {
       const sid = loreId(s);
       if (sid === r.id) return;
-      const k = loreKeyIn(e, text.get(sid));
+      const k = loreKeyIn(e, text.get(sid), sec);
       if (k) { from.push(sid); key = key || k; }
     });
     if (!from.length) return false;
@@ -7886,6 +7898,16 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
     from.sort((x, y) => (out.get(y).loop ?? 1) - (out.get(x).loop ?? 1));
     r.how = "rec"; r.key = key; r.from = from;
     if (r.loop === null) r.loop = Math.max(...from.map((f) => out.get(f).loop ?? 1)) + 1;
+    // where its secondary keyword was, when it has them (often a different entry, or the chat)
+    const c = loreCompile(e);
+    if (e.selective && c.sec.length && (e.selectiveLogic ?? 0) % 3 === 0) {
+      const secKeys = (e.keysecondary || []).map(loreSub).filter(Boolean);
+      const base = loreBase(e, gDepth);
+      outer: for (let i = 0; i < c.sec.length; i++) {
+        if (c.sec[i](base)) { r.secAt = `"${secKeys[i]}" in the chat`; break; }
+        for (const s of cands) { if (loreId(s) !== r.id && c.sec[i](text.get(loreId(s)))) { r.secAt = `"${secKeys[i]}" in ${loreTitle(s)}`; break outer; } }
+      }
+    }
     return true;
   };
   // With SillyTavern's steps, each entry only needs a look at the steps before its own.
@@ -7902,7 +7924,8 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
     for (let i = pending.length - 1; i >= 0; i--) {
       const e = pending[i];
       if (out.get(loreId(e)).loop !== null || e.excludeRecursion) continue;
-      if (!frontier.some((s) => loreId(s) !== loreId(e) && loreKeyIn(e, text.get(loreId(s))))) continue;
+      const sec = recBuf(e, entries.filter(canSource));
+      if (!frontier.some((s) => loreId(s) !== loreId(e) && loreKeyIn(e, text.get(loreId(s)), sec))) continue;
       resolve(e, entries.filter(canSource));            // every entry already in that mentions it
       pending.splice(i, 1);
       if (!e.preventRecursion) placed.push(e);
@@ -7912,10 +7935,11 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
   pending.forEach((e) => {
     const r = out.get(loreId(e));
     const depth = Number(e.scanDepth ?? gDepth);
-    const k = loreKeyIn(e, loreChatText(depth));
+    const all = recBuf(e, entries.filter(canSource));
+    const k = loreKeyIn(e, loreChatText(depth), all);
     if (k) { r.how = "chat"; r.key = k; return; }                    // delayed until recursion, but the key was in the chat
-    const o = loreOtherText(e).find((p) => loreKeyIn(e, p.t));
-    if (o) { r.how = "card"; r.key = loreKeyIn(e, o.t); r.where = o.label; return; }
+    const o = loreOtherText(e).find((p) => loreKeyIn(e, p.t, all));
+    if (o) { r.how = "card"; r.key = loreKeyIn(e, o.t, all); r.where = o.label; return; }
     r.how = e.vectorized ? "vector" : "ext";
     try { r.diag = loreDiagnose(e, r, entries, gDepth); } catch (err) { r.diag = { notes: [`Couldn't check: ${err?.message || err}`] }; }
   });
@@ -7958,7 +7982,11 @@ function loreDiagnose(e, r, entries, gDepth) {
       return [hit(chatText) ? "the scanned chat" : null, ...others.filter((s) => hit(String(s.content ?? ""))).map((s) => loreTitle(s))].filter(Boolean).slice(0, 4);
     })(),
   }));
-  const sec = (Array.isArray(e.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : []).map((k, i) => ({ k, chat: !!c.sec[i]?.(chatText) }));
+  const before = others.filter((s) => !s.preventRecursion);
+  const sec = (Array.isArray(e.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : []).map((k, i) => {
+    const t = c.sec[i];
+    return { k, chat: !!t?.(chatText), entries: t ? before.filter((s) => t(String(s.content ?? ""))).map((s) => loreTitle(s)).slice(0, 4) : [] };
+  });
   const cs = e.caseSensitive ?? loreWi?.world_info_case_sensitive ?? false;
   const ww = e.matchWholeWords ?? loreWi?.world_info_match_whole_words ?? false;
   const flags = [];
@@ -8016,7 +8044,7 @@ function loreDiagLines(d, pad = "   ") {
       k.entries?.length ? `in ${k.entries.map((x) => x.t).join(", ")}` : null, k.card?.length ? `in ${k.card.join(", ")}` : null].filter(Boolean);
     L.push(`${pad}key ${k.re ? "(regex) " : ""}"${k.k}": ${where.length ? where.join("; ") : "not found anywhere the HUD looked"}${k.loose?.length ? ` · near miss (inside a longer word / other capitals) in ${k.loose.join(", ")}` : ""}`);
   });
-  if (d.sec?.length) L.push(`${pad}secondary (${d.logic}): ${d.sec.map((x) => `"${x.k}" ${x.chat ? "in chat" : "not in chat"}`).join(", ")}`);
+  if (d.sec?.length) L.push(`${pad}secondary (${d.logic}): ${d.sec.map((x) => `"${x.k}" ${[x.chat ? "in chat" : null, x.entries?.length ? `in ${x.entries.join(", ")}` : null].filter(Boolean).join("; ") || "not found"}`).join(", ")}`);
   L.push(`${pad}scanned: ${d.msgs} message${d.msgs === 1 ? "" : "s"} (depth ${d.depth}), ${d.chars} characters · case-sensitive ${d.cs ? "on" : "off"} · whole words ${d.ww ? "on" : "off"}`);
   if (d.flags?.length) L.push(`${pad}settings: ${d.flags.join(" · ")}`);
   return L;
@@ -8032,7 +8060,7 @@ function loreReportText(rec, onlyId = null) {
   const byId = new Map(rec.entries.map((r) => [r.id, r]));
   rec.entries.filter((r) => !onlyId || r.id === onlyId).forEach((r) => {
     const how = (LORE_HOW[r.how] || LORE_HOW.ext).tag;
-    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"` : r.how === "chat" ? `"${r.key}" in the chat`
+    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${r.secAt ? ` · secondary ${r.secAt}` : ""}` : r.how === "chat" ? `"${r.key}" in the chat`
       : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
     L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
     if (r.diag) {
@@ -8253,6 +8281,7 @@ function loreRow(r, byId, kids, depth) {
       ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
       ${alsoFrom}${set_}
       ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
+      ${r.secAt ? `<div class="m">Secondary keyword: ${escHtml(r.secAt)}</div>` : ""}
       ${r.diag ? `<div class="m">${escHtml(r.diag.notes?.[0] || "")}</div>` : ""}
       <div class="rpg-lore-acts">
         ${r.how === "ext" || r.how === "vector" ? `<button class="rpg-lore-why" data-id="${escAttr(r.id)}">Why ${r.how === "vector" ? "Vector" : "Other"}?</button>` : ""}
@@ -11508,7 +11537,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.7", items: [
+  { build: "2026-11-28.8", items: [
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
     "Faster, most of all in long chats and on phones and tablets: the HUD no longer re-styles the whole page (chat included) every time it redraws, a new reply is read and drawn once instead of several times, background pictures are handed to the browser once instead of on every redraw, the Log only works out the turns it shows, and SAO's bars are measured once per redraw. Nothing looks different.",
