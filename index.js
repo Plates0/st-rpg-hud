@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.23";
+const HUD_BUILD = "2026-11-28.24";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -571,6 +571,7 @@ const defaultUiSettings = {
   minTabY: null,          // where the side tab was slid to: its centre, as a fraction of the screen height
   minLock: false,         // the minimized tab / button can't be moved
   meterIcons: {},         // System and Gray Fog: icons chosen for meters, by meter name (like meterColors)
+  hudEnabled: true,       // the master switch, in SillyTavern's Extensions panel: off, the HUD is gone and does nothing
   loreTrack: true,        // the Lore tab: record which lorebook entries go into each reply
   loreBadge: true,        // the number of entries under the minimized button; tap it for Lore
   loreOnly: false,        // Lore & Notes only: no RPG state, no prompt changes, just the Lore and Notes tabs
@@ -1502,7 +1503,7 @@ function rpgToast(kind, msg) {
 }
 
 setInterval(() => {
-  if (!notagWatch || notagWatch.done) return;
+  if (uiSettings.hudEnabled === false || !notagWatch || notagWatch.done) return;
   try { updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {}
 }, 1000);
 
@@ -5657,7 +5658,53 @@ function setSkin(name) {
   renderRPG();
 }
 
+// ---- the master switch (Extensions panel) ----
+// Off: everything the HUD put on the page is taken away and it stops reading
+// replies, changing prompts and tracking lorebooks, without a page reload.
+const hudOn = () => uiSettings.hudEnabled !== false;
+function hudTearDown() {
+  ["rpg-hud-container", "rpg-status-corner", "rpg-lore-full", "rpg-lore-badge", "rpg-transfer"].forEach((id) => document.getElementById(id)?.remove());
+  document.querySelectorAll(".rpg-fold-copy").forEach((x) => x.closest("div[style*='perspective']")?.remove());
+  try { notagWatch = null; } catch {}
+}
+function setHudEnabled(on) {
+  uiSettings.hudEnabled = !!on;
+  saveUiSettings();
+  const box = document.getElementById("rpg-hud-enabled");
+  if (box) box.checked = !!on;
+  if (!on) { try { loreGen = null; loreScan = null; loreFull = false; } catch {} hudTearDown(); return; }
+  renderRPG();
+  Promise.resolve(checkMessage()).catch(() => {});
+}
+function addExtensionsPanelSettings() {
+  if (document.getElementById("rpg-hud-ext-settings")) return;
+  const host = document.getElementById("extensions_settings2") || document.getElementById("extensions_settings");
+  if (!host) return false;
+  const wrap = document.createElement("div");
+  wrap.id = "rpg-hud-ext-settings";
+  wrap.innerHTML = `
+    <div class="inline-drawer">
+      <div class="inline-drawer-toggle inline-drawer-header">
+        <b>RPG HUD</b>
+        <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+      </div>
+      <div class="inline-drawer-content">
+        <label class="checkbox_label" for="rpg-hud-enabled" style="margin:6px 0 4px">
+          <input type="checkbox" id="rpg-hud-enabled" ${hudOn() ? "checked" : ""}>
+          <span>Enable the HUD</span>
+        </label>
+        <small style="display:block; opacity:.75; line-height:1.35">Off, the HUD disappears and does nothing at all: it doesn't read replies, change prompts or track lorebooks. Turning it back on brings it straight back, with no page reload. Your settings are kept either way.</small>
+        <small style="display:block; opacity:.5; margin-top:6px">Build ${escHtml(HUD_BUILD)}</small>
+      </div>
+    </div>`;
+  host.appendChild(wrap);
+  const box = wrap.querySelector("#rpg-hud-enabled");
+  box.addEventListener("change", () => setHudEnabled(box.checked));
+  return true;
+}
+
 function renderRPG() {
+  if (!hudOn()) { hudTearDown(); return; }
   if ((uiSettings.skin || "classic") === "sao") {
     const o = renderSaoSkin();
     try { renderStatusCorner(); } catch {}
@@ -8219,7 +8266,7 @@ function openLoreReport(onlyId = null) {
 }
 
 // ---- SillyTavern events ----
-const loreEnabled = () => uiSettings.loreTrack !== false;
+const loreEnabled = () => uiSettings.loreTrack !== false && uiSettings.hudEnabled !== false;
 // with the Lore tab off, none of this runs: nothing is watched, worked out or saved
 function loreOn(name, fn) { const evt = event_types?.[name]; if (evt) eventSource.on(evt, (...a) => { if (!loreEnabled() && name !== "CHAT_CHANGED") return; try { fn(...a); } catch (err) { console.warn("RPG HUD: lore", name, err); } }); }
 function setLoreTrack(on) {
@@ -11896,7 +11943,8 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.23", items: [
+  { build: "2026-11-28.24", items: [
+    "New: an on/off switch in SillyTavern's Extensions panel (RPG HUD → Enable the HUD). Off, the HUD disappears and does nothing at all; on, it's back at once. No page reload, unlike disabling the extension.",
     "Lore: filter chips under the summary, one per kind with its count (Chat, Recursion, Always, Sticky, Other…). Tap one to show only those entries, more to combine them, All to show everything.",
     "New option, Entry count when minimized (under Lore tab, on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in; tap it to open the HUD on the Lore tab.",
     "New option, Lore tab (top of Settings, on by default): turn it off and the Lore tab goes away and the HUD does no lorebook work at all when you send.",
@@ -12107,6 +12155,7 @@ const CLASSIC_HELP = [
   ["Lore: full screen", "The corner button next to the arrows opens Lore across the whole screen; ✕ or Esc closes it. The search box (and, full screen, all the controls) stays at the top as you scroll; the round buttons jump to the top or bottom."],
   ["Entry count", "Settings, under Lore tab (on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in. Tap the number to open the HUD on the Lore tab."],
   ["Lore tab", "Settings, on by default. Turn it off and the Lore tab goes away and the HUD does no lorebook work when you send. Using the HUD never closes SillyTavern's open drawers, so the lorebook editor stays open while you use Lore."],
+  ["Turning the HUD off", "SillyTavern's Extensions panel → RPG HUD → Enable the HUD. Off, the HUD disappears and does nothing (no reading replies, no prompt changes, no lorebook tracking); on, it's straight back. No page reload either way, and your settings are kept."],
   ["Lore & Notes only", "Settings, top. For bots that aren't RPGs: turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs. Turn it off to get everything back."],
   ["Notes", "Your own notes, never sent to the AI. This chat keeps them in the chat itself (clearing your cache won't lose them); All chats keeps them for every chat. Select text in the chat (an NPC's description, say), then + New or + Selected text to start a note with it."],
   ["Editing lists", "In Items, Skills and Passive, tap any icon to edit that list: change text, ✕ to delete, ▲▼ to reorder, + Add. Mastery and Quest have a ✎ button instead."],
@@ -14517,7 +14566,7 @@ function scanSignature(context, chat) {
 }
 let scanSeenMes = null;
 const checkMessage = async (manual = false, auto = false) => {
-  if (bondsEditMode || timersEditMode) return;
+  if (!hudOn() || bondsEditMode || timersEditMode) return;
   if (manual) console.log("RPG HUD: Manual Scan...");
 
   const context = SillyTavern.getContext();
@@ -14601,7 +14650,7 @@ import { eventSource, event_types } from '../../../../script.js';
 
 // --- PROMPT INJECTION (Toggleable Interceptor) ---
 eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, (payload) => {
-    if (uiSettings.loreOnly || !autoInjectState || !rpgState || Object.keys(rpgState).length === 0) return;
+    if (!hudOn() || uiSettings.loreOnly || !autoInjectState || !rpgState || Object.keys(rpgState).length === 0) return;
 
     const pipeString = buildPipeString(rpgState);
 
@@ -14637,7 +14686,7 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
     }
     // small delay: some events fire before chat[] is updated
     setTimeout(() => {
-      if (name === "MESSAGE_RECEIVED" && !uiSettings.loreOnly) { try { if (scrubBlockedFromLatest()) invalidateHistoryMemory(); } catch {} }
+      if (name === "MESSAGE_RECEIVED" && !uiSettings.loreOnly && hudOn()) { try { if (scrubBlockedFromLatest()) invalidateHistoryMemory(); } catch {} }
       checkMessage(false, true);
     }, 150);
   });
@@ -14670,6 +14719,14 @@ jQuery(() => {
   try {
     document.documentElement.style.scrollbarGutter = "stable";
   } catch {}
+
+  // the on/off switch in SillyTavern's Extensions panel (the panel may be built after us)
+  try {
+    if (!addExtensionsPanelSettings()) {
+      let tries = 0;
+      const again = setInterval(() => { if (addExtensionsPanelSettings() !== false || ++tries > 40) clearInterval(again); }, 500);
+    }
+  } catch (e) { console.warn("RPG HUD: couldn't add the Extensions panel switch", e); }
 
   try {
     renderRPG();
