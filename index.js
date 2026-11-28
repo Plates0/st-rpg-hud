@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.5";
+const HUD_BUILD = "2026-11-28.6";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -4722,7 +4722,12 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 	    box-sizing:border-box;
 	  ">${ico("⚙️", "gear")}</button>
 	
-	  ${LO ? "" : `<button id="rpg-scan-btn" title="Scan" style="
+	  ${LO ? `<button id="rpg-lore-report-btn" title="Lore report: every entry in the latest reply and why it got in, to copy" style="
+	    background:#333; border:1px solid #777; color:#fff;
+	    cursor:pointer; width:34px; height:26px;
+	    display:flex; align-items:center; justify-content:center;
+	    box-sizing:border-box;
+	  ">${ico("📋", "report")}</button>` : `<button id="rpg-scan-btn" title="Scan" style="
 	    background:#333; border:1px solid #C0A040; color:#fff;
 	    cursor:pointer; width:34px; height:26px;
 	    display:flex; align-items:center; justify-content:center;
@@ -4929,6 +4934,7 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
     bind("tab-env", () => switchTab("env"));
     bind("tab-log", () => switchTab("log"));
     bind("tab-lore", () => switchTab("lore"));
+    bind("rpg-lore-report-btn", () => openLoreReport());
     bind("tab-notes", () => switchTab("notes"));
     if (activeTab === "notes") bindNotes(container);
     if (activeTab === "lore") bindLore(container);
@@ -7687,8 +7693,7 @@ textarea.rpg-note-in{min-height:130px; resize:vertical; line-height:1.4}
 // out which keyword matched where. Kept on this device only, never sent.
 // =====================================================================
 const LORE_KEY = "rpgHud:lore:v1";
-const LORE_PER_CHAT = 20;          // records kept per chat
-const LORE_CHATS = 8;              // chats kept
+const LORE_CHATS = 8;              // chats whose latest reply is kept
 const LORE_PREVIEW = 220;          // characters of each entry's text kept for the preview
 const LORE_SEARCH_AT = 10;
 let loreSel = null;                // id of the record on show; null = the newest
@@ -7703,29 +7708,55 @@ try { import("../../../world-info.js").then((m) => { loreWi = m; }).catch(() => 
 const loreId = (e) => `${e?.world}.${e?.uid}`;
 const loreTitle = (e) => String(e?.comment || "").trim() || (Array.isArray(e?.key) && e.key[0]) || `Entry ${e?.uid ?? "?"}`;
 
+// Only the latest reply is kept (and, apart from it, the latest background
+// generation, so a summariser running after a reply doesn't replace it).
+// Older replies' lore isn't saved. Held in memory; the latest per chat is
+// also written to this device so a refresh doesn't empty the tab.
+let loreMem = null;                // { order: [chatKey], chats: { chatKey: [records] } }
+const loreIsBg = (r) => r?.type === "quiet" || r?.type === "impersonate";
+function loreTrim(list) {
+  const main = list.find((r) => !loreIsBg(r)), bg = list.find(loreIsBg);
+  return [main, bg].filter(Boolean).sort((x, y) => y.t - x.t);
+}
 function loreLoad() {
-  try { const v = JSON.parse(localStorage.getItem(LORE_KEY) || "null"); if (v && v.chats) return v; } catch {}
-  return { order: [], chats: {} };
+  if (loreMem) return loreMem;
+  let v = null;
+  try { v = JSON.parse(localStorage.getItem(LORE_KEY) || "null"); } catch {}
+  loreMem = v && v.chats ? v : { order: [], chats: {} };
+  // earlier builds kept 20 replies per chat: cut those back to the latest
+  let trimmed = false;
+  Object.keys(loreMem.chats).forEach((k) => { const t = loreTrim(loreMem.chats[k] || []); if (t.length !== (loreMem.chats[k] || []).length) trimmed = true; loreMem.chats[k] = t; });
+  if (trimmed) lorePersist();
+  return loreMem;
+}
+// the record on show: the one picked with the arrows, else the latest reply
+// (a background generation is only shown when picked, or when it's all there is)
+function loreAt(recs) {
+  const i = loreSel ? recs.findIndex((r) => r.id === loreSel) : -1;
+  if (i >= 0) return i;
+  const main = recs.findIndex((r) => !loreIsBg(r));
+  return main >= 0 ? main : 0;
 }
 function loreChatKey() { try { return currentChatKey(SillyTavern.getContext()); } catch { return "@none"; } }
 function loreRecords() { const all = loreLoad(); return all.chats[loreChatKey()] || []; }
+function lorePersist() {
+  const all = loreMem;
+  for (let tries = 0; tries < 6; tries++) {
+    try { localStorage.setItem(LORE_KEY, JSON.stringify(all)); return; } catch {
+      const victim = all.order.length > 1 ? all.order.pop() : null;   // storage full: drop the oldest chat
+      if (victim) delete all.chats[victim]; else return;
+    }
+  }
+}
 function loreSaveRecord(rec) {
   const all = loreLoad();
   const k = loreChatKey();
-  const list = all.chats[k] || (all.chats[k] = []);
-  const at = list.findIndex((r) => r.id === rec.id);
-  if (at >= 0) list[at] = rec; else list.unshift(rec);
-  list.splice(LORE_PER_CHAT);
+  const list = (all.chats[k] || []).filter((r) => r.id !== rec.id);
+  all.chats[k] = loreTrim([rec, ...list.filter((r) => loreIsBg(r) !== loreIsBg(rec))]);
   all.order = [k, ...all.order.filter((x) => x !== k)];
   all.order.splice(LORE_CHATS).forEach((old) => delete all.chats[old]);
   Object.keys(all.chats).forEach((x) => { if (!all.order.includes(x)) delete all.chats[x]; });
-  for (let tries = 0; tries < 6; tries++) {
-    try { localStorage.setItem(LORE_KEY, JSON.stringify(all)); return; } catch {
-      // storage full: drop the oldest chat, then the oldest records of this one
-      const victim = all.order.length > 1 ? all.order.pop() : null;
-      if (victim) delete all.chats[victim]; else list.splice(Math.max(1, Math.floor(list.length / 2)));
-    }
-  }
+  lorePersist();
 }
 
 // ---- matching, the same way SillyTavern does it ----
@@ -7886,8 +7917,157 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
     const o = loreOtherText(e).find((p) => loreKeyIn(e, p.t));
     if (o) { r.how = "card"; r.key = loreKeyIn(e, o.t); r.where = o.label; return; }
     r.how = e.vectorized ? "vector" : "ext";
+    try { r.diag = loreDiagnose(e, r, entries, gDepth); } catch (err) { r.diag = { notes: [`Couldn't check: ${err?.message || err}`] }; }
   });
   return [...out.values()];
+}
+
+// Everything the HUD checked for an entry it couldn't explain, recorded at the
+// time (the chat moves on), for the "Why Other?" view and the report.
+const LORE_LOGIC = ["AND ANY", "NOT ALL", "NOT ANY", "AND ALL"];
+function loreDiagnose(e, r, entries, gDepth) {
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const depth = Number(e.scanDepth ?? gDepth);
+  const chatText = loreChatText(depth);
+  const c = loreCompile(e);
+  const others = entries.filter((s) => loreId(s) !== r.id);
+  const chat = ctx?.chat || [];
+  // the newest message further back than the scan depth that has the key
+  const olderHit = (test) => {
+    let seen = 0;
+    for (let i = chat.length - 1; i >= 0 && seen < depth + 400; i--) {
+      const m = chat[i];
+      if (!m || m.is_system) continue;
+      if (++seen <= depth) continue;
+      if (test(String(m.mes ?? "")) || (m.name && test(`${m.name}: ${m.mes ?? ""}`))) return i;
+    }
+    return null;
+  };
+  const card = loreOtherText({ matchPersonaDescription: true, matchCharacterDescription: true, matchCharacterPersonality: true,
+    matchScenario: true, matchCreatorNotes: true, matchCharacterDepthPrompt: true });
+  const keys = c.prim.map(({ k, test }) => ({
+    k, re: !!loreRegex(k),
+    chat: test(chatText),
+    older: olderHit(test),
+    entries: others.filter((s) => test(String(s.content ?? ""))).map((s) => ({ t: loreTitle(s), norec: !!s.preventRecursion })).slice(0, 6),
+    card: card.filter((p) => test(p.t)).map((p) => p.label),
+  }));
+  const sec = (Array.isArray(e.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : []).map((k, i) => ({ k, chat: !!c.sec[i]?.(chatText) }));
+  const cs = e.caseSensitive ?? loreWi?.world_info_case_sensitive ?? false;
+  const ww = e.matchWholeWords ?? loreWi?.world_info_match_whole_words ?? false;
+  const flags = [];
+  const f = (on, t) => { if (on) flags.push(t); };
+  f(e.constant, "always on");
+  f(e.vectorized, "vectorized (vector search)");
+  f(e.sticky, `sticky ${e.sticky}`); f(e.cooldown, `cooldown ${e.cooldown}`); f(e.delay, `delay ${e.delay}`);
+  f(e.delayUntilRecursion, `delay until recursion${e.delayUntilRecursion === true ? "" : ` (level ${e.delayUntilRecursion})`}`);
+  f(e.excludeRecursion, "can't be set off by other entries");
+  f(e.preventRecursion, "its text doesn't set off others");
+  f(e.useProbability && e.probability !== 100, `probability ${e.probability}%`);
+  f(e.group, `inclusion group "${e.group}"`);
+  f((e.decorators || []).length, `decorators ${(e.decorators || []).join(" ")}`);
+  f(Array.isArray(e.triggers) && e.triggers.length, `only for ${(e.triggers || []).join(", ")}`);
+  f(e.characterFilter?.names?.length || e.characterFilter?.tags?.length, `character filter (${e.characterFilter?.isExclude ? "exclude" : "include"})`);
+  f(e.scanDepth != null, `own scan depth ${e.scanDepth}`);
+  f(e.caseSensitive != null, `case-sensitive ${e.caseSensitive ? "on" : "off"}`);
+  f(e.matchWholeWords != null, `whole words ${e.matchWholeWords ? "on" : "off"}`);
+  ["matchPersonaDescription", "matchCharacterDescription", "matchCharacterPersonality", "matchScenario", "matchCreatorNotes", "matchCharacterDepthPrompt"]
+    .forEach((m) => f(e[m], m.replace(/^match/, "scans ").replace(/([A-Z])/g, " $1").toLowerCase()));
+  // the likeliest explanations, most specific first
+  const notes = [];
+  if (!c.prim.length) notes.push("It has no keywords, so only being always on, vector search, sticky, a decorator or another extension can turn it on.");
+  const inChat = keys.find((x) => x.chat);
+  if (inChat && sec.length) notes.push(`"${inChat.k}" is in the chat, but its secondary keywords (${LORE_LOGIC[e.selectiveLogic ?? 0] || "AND ANY"}) didn't pass as the HUD reads them. Check them, or a macro in them.`);
+  else if (inChat) notes.push(`"${inChat.k}" is in the chat, yet SillyTavern reported it on step ${r.loop ?? "?"}: it may have been held back (delay until recursion, or a step limit).`);
+  const old = keys.find((x) => x.older !== null);
+  if (old) notes.push(`"${old.k}" is in message #${old.older}, further back than the scan depth (${depth}). Min Activations, if it's set, lets SillyTavern look further back until enough entries are on.`);
+  const viaEntry = keys.find((x) => x.entries.length);
+  if (viaEntry) {
+    const src = viaEntry.entries[0];
+    notes.push(e.excludeRecursion ? `"${viaEntry.k}" is in ${src.t}'s text, but this entry can't be set off by other entries.`
+      : src.norec ? `"${viaEntry.k}" is in ${src.t}'s text, but that entry's text doesn't set off others.`
+      : `"${viaEntry.k}" is in ${src.t}'s text, but not on a step before this one.`);
+  }
+  const viaCard = keys.find((x) => x.card.length);
+  if (viaCard) notes.push(`"${viaCard.k}" is in ${viaCard.card[0]}, but this entry isn't set to scan it.`);
+  if (e.vectorized) notes.push("It's marked for vector search, which picks entries by meaning rather than keywords.");
+  if (!notes.length) notes.push("None of its keywords is in the scanned messages, the character card, Author's Note or the other entries' text. Most likely an extension or vector search turned it on, or it stayed on from a message the HUD didn't see (sticky).");
+  return {
+    depth, chars: chatText.length, msgs: Math.min(depth, chat.filter((m) => m && !m.is_system).length),
+    cs, ww, logic: sec.length ? (LORE_LOGIC[e.selectiveLogic ?? 0] || "AND ANY") : "", keys, sec, flags, notes,
+  };
+}
+
+// ---- report (copyable text) ----
+function loreDiagLines(d, pad = "   ") {
+  if (!d) return [];
+  const L = [];
+  (d.notes || []).forEach((n) => L.push(`${pad}why: ${n}`));
+  (d.keys || []).forEach((k) => {
+    const where = [k.chat ? "in the scanned chat" : null, k.older !== null && k.older !== undefined ? `in message #${k.older} (beyond depth)` : null,
+      k.entries?.length ? `in ${k.entries.map((x) => x.t).join(", ")}` : null, k.card?.length ? `in ${k.card.join(", ")}` : null].filter(Boolean);
+    L.push(`${pad}key ${k.re ? "(regex) " : ""}"${k.k}": ${where.length ? where.join("; ") : "not found anywhere the HUD looked"}`);
+  });
+  if (d.sec?.length) L.push(`${pad}secondary (${d.logic}): ${d.sec.map((x) => `"${x.k}" ${x.chat ? "in chat" : "not in chat"}`).join(", ")}`);
+  L.push(`${pad}scanned: ${d.msgs} message${d.msgs === 1 ? "" : "s"} (depth ${d.depth}), ${d.chars} characters · case-sensitive ${d.cs ? "on" : "off"} · whole words ${d.ww ? "on" : "off"}`);
+  if (d.flags?.length) L.push(`${pad}settings: ${d.flags.join(" · ")}`);
+  return L;
+}
+function loreReportText(rec, onlyId = null) {
+  const wi = loreWi || {};
+  const opt = (k) => (wi[k] === undefined ? "?" : typeof wi[k] === "boolean" ? (wi[k] ? "on" : "off") : wi[k]);
+  const L = [];
+  L.push(`RPG HUD lore report · build ${HUD_BUILD} · ${new Date().toLocaleString()}`);
+  L.push(`${loreRecLabel(rec)} · ${rec.entries.length} entr${rec.entries.length === 1 ? "y" : "ies"} · steps from SillyTavern: ${rec.steps === null || rec.steps === undefined ? "not reported" : rec.steps}`);
+  L.push(`World Info: depth ${opt("world_info_depth")} · recursive ${opt("world_info_recursive")} · max steps ${opt("world_info_max_recursion_steps")} · min activations ${opt("world_info_min_activations")} · case-sensitive ${opt("world_info_case_sensitive")} · whole words ${opt("world_info_match_whole_words")} · include names ${opt("world_info_include_names")} · budget ${opt("world_info_budget")}%`);
+  L.push("");
+  const byId = new Map(rec.entries.map((r) => [r.id, r]));
+  rec.entries.filter((r) => !onlyId || r.id === onlyId).forEach((r) => {
+    const how = (LORE_HOW[r.how] || LORE_HOW.ext).tag;
+    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"` : r.how === "chat" ? `"${r.key}" in the chat`
+      : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
+    L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
+    if (r.diag) L.push(...loreDiagLines(r.diag));
+    else if ((r.how === "ext" || r.how === "vector") && !r.diag) L.push("   (recorded by an older build: no details kept)");
+  });
+  if (!onlyId && rec.skipped?.length) {
+    L.push("", "Matched but left out:");
+    rec.skipped.forEach((x) => L.push(`  ${x.title} (${x.w} #${x.uid}) · ${x.why === "budget" ? "over the token budget" : "lost its probability roll"}`));
+  }
+  return L.join("\n");
+}
+function openLoreReport(onlyId = null) {
+  const recs = loreRecords();
+  const at = loreAt(recs);
+  const rec = recs[at];
+  if (!rec) { if (window.toastr) hudToast.info("No lorebook activity recorded in this chat yet."); return; }
+  const text = loreReportText(rec, onlyId);
+  document.getElementById("rpg-transfer")?.remove();
+  const wrap = document.createElement("div");
+  wrap.id = "rpg-transfer";        // the settings-transfer sheet's look
+  wrap.innerHTML = `<div class="rpg-tr-sheet" role="dialog" aria-label="Lore report">
+      <div class="rpg-tr-head"><b>${onlyId ? "Why Other?" : "Lore report"}</b><button class="rpg-tr-x" title="Close">&#10005;</button></div>
+      <p class="rpg-tr-hint">${onlyId ? "What the HUD checked for this entry when the reply was sent. " : "Every entry in this reply and why it got in, with what the HUD checked for the ones marked Other. "}Copy it to share it.</p>
+      <textarea id="rpg-lr-text" readonly style="min-height:240px; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:12px; white-space:pre-wrap"></textarea>
+      <div class="rpg-tr-btns"><button id="rpg-lr-copy" class="primary">Copy</button></div>
+      <p class="rpg-tr-msg" id="rpg-lr-msg"></p>
+    </div>`;
+  document.body.appendChild(wrap);
+  const ta = wrap.querySelector("#rpg-lr-text");
+  ta.value = text;
+  const close = () => wrap.remove();
+  wrap.querySelector(".rpg-tr-x").onclick = close;
+  wrap.onclick = (ev) => { if (ev.target === wrap) close(); };
+  ["click", "pointerdown", "touchstart"].forEach((ev) => wrap.addEventListener(ev, (x) => x.stopPropagation()));
+  wrap.addEventListener("keydown", (ev) => { ev.stopPropagation(); if (ev.key === "Escape") close(); });
+  wrap.querySelector("#rpg-lr-copy").onclick = async () => {
+    const m = wrap.querySelector("#rpg-lr-msg");
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+    if (!ok) { try { ta.focus(); ta.select(); ta.setSelectionRange(0, text.length); ok = document.execCommand("copy"); } catch {} }
+    m.textContent = ok ? "Copied." : "Couldn't copy automatically: the text is selected, so copy it by hand.";
+    if (!ok) { ta.focus(); ta.select(); }
+  };
 }
 
 // ---- SillyTavern events ----
@@ -8059,7 +8239,9 @@ function loreRow(r, byId, kids, depth) {
       ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
       ${alsoFrom}${set_}
       ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
+      ${r.diag ? `<div class="m">${escHtml(r.diag.notes?.[0] || "")}</div>` : ""}
       <div class="rpg-lore-acts">
+        ${r.how === "ext" || r.how === "vector" ? `<button class="rpg-lore-why" data-id="${escAttr(r.id)}">Why ${r.how === "vector" ? "Vector" : "Other"}?</button>` : ""}
         ${r.len > (r.text || "").length ? `<button class="rpg-lore-fulltext" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}">Show full text</button>` : ""}
         <button class="rpg-lore-open" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}" data-title="${escAttr(r.title)}">Open in lorebook</button>
       </div>
@@ -8077,7 +8259,7 @@ function loreHtml(inFull = false) {
   if (!recs.length) {
     return `<div class="rpg-lore">${inFull ? `<div class="rpg-notes-row top"><span class="rpg-lore-which">Lore</span>${fsBtn}</div>` : ""}<p class="rpg-notes-empty">No lorebook activity recorded in this chat yet. Send a message or swipe, and the entries that go into it show up here as soon as you send, with what triggered each one.</p>${inFull ? "" : `<div class="rpg-notes-row">${fsBtn}</div>`}</div>`;
   }
-  const at = Math.max(0, loreSel ? recs.findIndex((r) => r.id === loreSel) : 0);
+  const at = loreAt(recs);
   const rec = recs[at];
   const byId = new Map(rec.entries.map((r) => [r.id, r]));
   const kids = new Map();
@@ -8121,7 +8303,10 @@ function loreHtml(inFull = false) {
       <span class="rpg-notes-seg">
         <button data-lore-view="chain" class="${loreView === "chain" ? "on" : ""}">Chain</button><button data-lore-view="books" class="${loreView === "books" ? "on" : ""}">By book</button>
       </span>
-      ${rec.mes !== null && rec.mes !== undefined ? `<button id="rpg-lore-goto">Go to message</button>` : ""}
+      <span class="rpg-lore-acts2">
+        ${inFull || (uiSettings.loreOnly && (uiSettings.skin || "classic") === "sao") ? `<button id="rpg-lore-report" title="Every entry and why it got in, to copy">Report</button>` : ""}
+        ${rec.mes !== null && rec.mes !== undefined ? `<button id="rpg-lore-goto">Go to message</button>` : ""}
+      </span>
     </div>
     <div class="rpg-notes-meta">${escHtml(sum)}${rec.live ? " · the reply is still being written" : ""}</div>`;
   const head = whole
@@ -8165,10 +8350,10 @@ function bindLore(root) {
   loreBindJumps(root);
   const $ = (sel) => root.querySelector(sel);
   const recs = loreRecords();
-  const at = Math.max(0, loreSel ? recs.findIndex((r) => r.id === loreSel) : 0);
+  const at = loreAt(recs);
   const btn = (sel, fn) => { const el = $(sel); if (el) el.onclick = (e) => { e.stopPropagation(); fn(el); }; };
   btn("#rpg-lore-older", () => { if (recs[at + 1]) { loreSel = recs[at + 1].id; renderRPG(); } });
-  btn("#rpg-lore-newer", () => { loreSel = at - 1 > 0 ? recs[at - 1].id : null; renderRPG(); });
+  btn("#rpg-lore-newer", () => { if (recs[at - 1]) { loreSel = recs[at - 1].id; renderRPG(); } });
   btn("#rpg-lore-goto", () => {
     const m = recs[at]?.mes;
     const el = document.querySelector(`#chat .mes[mesid="${m}"]`);
@@ -8178,6 +8363,8 @@ function bindLore(root) {
   root.querySelectorAll("[data-lore-view]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreView = b.dataset.loreView; renderRPG(); });
   root.querySelectorAll(".rpg-lore summary").forEach((s) => s.addEventListener("click", (e) => e.stopPropagation()));
   btn("#rpg-lore-fs", () => { loreFull = !loreFull; renderRPG(); });
+  root.querySelectorAll(".rpg-lore-why").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openLoreReport(b.dataset.id); });
+  btn("#rpg-lore-report", () => openLoreReport());
   root.querySelectorAll(".rpg-lore-open").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreOpenEntry(b.dataset.w, b.dataset.uid, b.dataset.title); });
   root.querySelectorAll(".rpg-lore-fulltext").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
@@ -8309,6 +8496,8 @@ const LORE_CSS = `
 .rpg-lore-acts{display:flex; flex-wrap:wrap; gap:5px}
 .rpg-lore-acts button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
 #rpg-lore-fs{display:inline-grid; place-items:center; min-width:26px}
+.rpg-lore-acts2{display:inline-flex; gap:5px}
+.rpg-lore-acts2 button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 9px; font-size:.95em}
 /* the controls that follow the list as it scrolls */
 .rpg-lore-head{position:sticky; top:-5px; z-index:4; display:flex; flex-direction:column; gap:5px; margin:-5px -5px 0; padding:5px 5px 6px}
 .rpg-lore-head.slim{flex-direction:row; align-items:center; gap:5px; margin:0 -5px; padding:4px 5px 5px}
@@ -10718,6 +10907,7 @@ const SYS_ICON_PATHS = {
   gear: '<path d="M6.94 3.42L7.08 1.46L8.92 1.46L9.06 3.42L10.49 4.01L11.97 2.73L13.27 4.03L11.99 5.51L12.58 6.94L14.54 7.08L14.54 8.92L12.58 9.06L11.99 10.49L13.27 11.97L11.97 13.27L10.49 11.99L9.06 12.58L8.92 14.54L7.08 14.54L6.94 12.58L5.51 11.99L4.03 13.27L2.73 11.97L4.01 10.49L3.42 9.06L1.46 8.92L1.46 7.08L3.42 6.94L4.01 5.51L2.73 4.03L4.03 2.73L5.51 4.01z" stroke-width="1.3"/><circle cx="8" cy="8" r="2.1"/>',
   log: '<path d="M4.5 2.5h6.5a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H4.5a1.5 1.5 0 0 1-1.5-1.5V4a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M5.8 6h4.4M5.8 8.5h4.4M5.8 11h2.6"/>',
   help: '<circle cx="8" cy="8" r="6"/><path d="M6.3 6.2a1.8 1.8 0 1 1 2.5 1.7c-.5.2-.8.6-.8 1.1v.4M8 11.6v.1"/>',
+  report: '<path d="M5.6 2.6h4.8v2H5.6z"/><path d="M5.4 3.6H4a1 1 0 0 0-1 1v8.4a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V4.6a1 1 0 0 0-1-1h-1.4"/><path d="M5.6 8h4.8M5.6 10.6h3"/>',
   pencil: '<path d="M10.8 2.7l2.5 2.5-7.6 7.6-3.2.7.7-3.2z"/><path d="M9.3 4.2l2.5 2.5"/>',
   trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9"/>',
   sweep: '<path d="M11 2L8 8"/><path d="M5 8.5h5.5l1 5.5H4z"/><path d="M6.8 11v3M8.7 11v3"/>',
@@ -11304,8 +11494,8 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.5", items: [
-    "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Step back through earlier replies with the arrows. Kept on this device for the last 20 replies of each chat.",
+  { build: "2026-11-28.6", items: [
+    "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
     "Faster, most of all in long chats and on phones and tablets: the HUD no longer re-styles the whole page (chat included) every time it redraws, a new reply is read and drawn once instead of several times, background pictures are handed to the browser once instead of on every redraw, the Log only works out the turns it shows, and SAO's bars are measured once per redraw. Nothing looks different.",
     "New option, Lore & Notes only (top of Settings): turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs, for bots that aren't RPGs. Turn it off to get everything back.",
