@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.20";
+const HUD_BUILD = "2026-11-28.21";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -8657,12 +8657,23 @@ function placeLoreBadge() {
   if (!el) return;
   if (!anchor) { el.remove(); return; }
   const r = anchor.getBoundingClientRect(), b = el.getBoundingClientRect();
-  const vw = window.innerWidth, vh = window.innerHeight;
+  // the page's own width, without a scrollbar: the side tabs sit against that
+  const vw = document.documentElement.clientWidth || window.innerWidth, vh = window.innerHeight;
   // Gray Fog's round button has a ring and glow past its edge: leave room for it
   const gap = anchor.classList?.contains("fog-orb") ? 10 : 4;
-  let x = r.left + r.width / 2 - b.width / 2, y = r.bottom + gap;
+  // A side tab sits against the screen's edge, so the number does too: the
+  // tab's width, rounded only on the open side, centred on what you can see
+  const edge = anchor.id === "rpg-hud-container" || anchor.classList?.contains("fog-tab");
+  el.classList.toggle("edge", edge);
+  if (edge) {
+    const rr = parseFloat(getComputedStyle(anchor).borderTopLeftRadius), rad = Number.isFinite(rr) ? rr : 8;   // square tab, square number
+    el.style.width = `${Math.round(r.width)}px`;
+    el.style.borderRadius = `${Math.min(9, rad)}px 0 0 ${Math.min(9, rad)}px`;
+  } else { el.style.width = ""; el.style.borderRadius = ""; }
+  const w = edge ? Math.round(r.width) : b.width;
+  let x = edge ? r.right - w : r.left + r.width / 2 - w / 2, y = r.bottom + gap;
   if (y + b.height > vh - 4) y = r.top - b.height - gap;                // no room below: above it
-  x = Math.max(4, Math.min(vw - b.width - 4, x));
+  if (!edge) x = Math.max(4, Math.min(vw - w - 4, x));
   el.style.left = `${Math.round(x)}px`; el.style.top = `${Math.round(y)}px`;
 }
 function openLoreFromBadge() {
@@ -8689,6 +8700,7 @@ function loreBadgeStyle() {
   font:600 11px/15px system-ui, -apple-system, sans-serif; text-align:center; cursor:pointer; opacity:.6; transition:opacity .2s;
   -webkit-tap-highlight-color:transparent; touch-action:manipulation; user-select:none}
 #rpg-lore-badge:hover, #rpg-lore-badge:focus-visible{opacity:1}
+#rpg-lore-badge.edge{min-width:0; padding:0 0 0 1px; border-right:0 !important}
 #rpg-lore-badge.classic{background:rgba(0,0,0,.7); color:#C0A040; border:1px solid rgba(192,160,64,.7)}
 #rpg-lore-badge.system{background:rgba(4,10,20,.75); color:#8fd0ff; border:1px solid rgba(143,208,255,.55); box-shadow:0 0 6px rgba(90,170,255,.35)}
 #rpg-lore-badge.fog{background:rgba(24,24,29,.75); color:#d6d8e0; border:1px solid rgba(205,208,218,.45); font-family:Georgia, serif; font-weight:normal}
@@ -11811,7 +11823,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.20", items: [
+  { build: "2026-11-28.21", items: [
     "New option, Entry count when minimized (under Lore tab, on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in; tap it to open the HUD on the Lore tab.",
     "New option, Lore tab (top of Settings, on by default): turn it off and the Lore tab goes away and the HUD does no lorebook work at all when you send.",
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
