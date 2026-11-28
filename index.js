@@ -522,7 +522,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.3";
+const HUD_BUILD = "2026-11-28.4";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7626,36 +7626,60 @@ function loreRegex(s) {
   if (!m || /(^|[^\\])\//.test(m[1])) return null;
   try { return new RegExp(m[1].replace("\\/", "/"), m[2]); } catch { return null; }
 }
-function loreMatch(hay, key, e) {
-  if (!hay || !key) return false;
+function loreSub(s) { try { return String(SillyTavern.getContext().substituteParams?.(s) ?? s).trim(); } catch { return String(s ?? "").trim(); } }
+// Keys are compiled once per entry and texts lowercased once per scan, since
+// one scan can test hundreds of entries against hundreds of others' text.
+let loreLowMemo = new Map();
+const loreLow = (t) => { let v = loreLowMemo.get(t); if (v === undefined) { v = t.toLowerCase(); loreLowMemo.set(t, v); } return v; };
+const loreCompiled = new WeakMap();
+function loreCompileKey(key, e) {
   const re = loreRegex(key);
-  if (re) { re.lastIndex = 0; return re.test(hay); }
+  if (re) return (raw) => { re.lastIndex = 0; return re.test(raw); };
   const cs = e?.caseSensitive ?? loreWi?.world_info_case_sensitive ?? false;
   const ww = e?.matchWholeWords ?? loreWi?.world_info_match_whole_words ?? false;
-  const H = cs ? hay : hay.toLowerCase(), K = cs ? key : key.toLowerCase();
-  if (!ww || K.split(/\s+/).length > 1) return H.includes(K);
-  return new RegExp(`(?:^|\\W)(${K.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?:$|\\W)`).test(H);
+  const K = cs ? key : key.toLowerCase();
+  const pick = (raw) => (cs ? raw : loreLow(raw));
+  if (!ww || K.split(/\s+/).length > 1) return (raw) => pick(raw).includes(K);
+  const wre = new RegExp(`(?:^|\\W)(${K.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?:$|\\W)`);
+  return (raw) => { const h = pick(raw); return h.includes(K) && wre.test(h); };   // cheap check first
 }
-function loreSub(s) { try { return String(SillyTavern.getContext().substituteParams?.(s) ?? s).trim(); } catch { return String(s ?? "").trim(); } }
+function loreCompile(e) {
+  let c = loreCompiled.get(e);
+  if (c) return c;
+  const keys = (Array.isArray(e?.key) ? e.key : []).map(loreSub).filter(Boolean);
+  const sec = Array.isArray(e?.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : [];
+  c = { prim: keys.map((k) => ({ k, test: loreCompileKey(k, e) })), sec: sec.map((k) => loreCompileKey(k, e)) };
+  loreCompiled.set(e, c);
+  return c;
+}
 // the first primary key of e found in text, if its secondary keys allow it
 function loreKeyIn(e, text) {
-  const keys = Array.isArray(e?.key) ? e.key : [];
-  const hit = keys.map(loreSub).find((k) => k && loreMatch(text, k, e));
+  if (!text) return null;
+  const c = loreCompile(e);
+  const hit = c.prim.find((p) => p.test(text))?.k;
   if (!hit) return null;
-  const sec = Array.isArray(e?.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : [];
-  if (!e.selective || !sec.length) return hit;
-  const m = sec.map((k) => loreMatch(text, k, e));
+  if (!e.selective || !c.sec.length) return hit;
+  const m = c.sec.map((t) => t(text));
   const logic = e.selectiveLogic ?? 0;   // 0 AND ANY, 1 NOT ALL, 2 NOT ANY, 3 AND ALL
   const ok = logic === 0 ? m.some(Boolean) : logic === 1 ? !m.every(Boolean) : logic === 2 ? !m.some(Boolean) : m.every(Boolean);
   return ok ? hit : null;
 }
 
 // the chat as SillyTavern scans it: newest first, "Name: text", up to depth messages
+let loreChatMemo = null;
 function loreChatText(depth) {
+  if (loreChatMemo?.has(depth)) return loreChatMemo.get(depth);
   let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
   const names = loreWi?.world_info_include_names ?? true;
-  const msgs = (ctx?.chat || []).filter((m) => m && !m.is_system).slice().reverse();
-  return msgs.slice(0, Math.max(0, depth)).map((m) => (names && m.name ? `${m.name}: ` : "") + String(m.mes ?? "")).join("\n");
+  const chat = ctx?.chat || [];
+  const out = [];
+  for (let i = chat.length - 1; i >= 0 && out.length < Math.max(0, depth); i--) {     // newest first, no copying the whole chat
+    const m = chat[i];
+    if (m && !m.is_system) out.push((names && m.name ? `${m.name}: ` : "") + String(m.mes ?? ""));
+  }
+  const text = out.join("\n");
+  loreChatMemo?.set(depth, text);
+  return text;
 }
 function loreOtherText(e) {
   let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
@@ -7676,6 +7700,10 @@ function loreOtherText(e) {
 // SillyTavern, when it reported them; without them, chat matches come first
 // and recursion is followed outwards level by level.
 function loreAnalyse(entries, scan, stickyLeft = new Map()) {
+  loreChatMemo = new Map(); loreLowMemo = new Map();
+  try { return loreAnalyseRun(entries, scan, stickyLeft); } finally { loreChatMemo = null; loreLowMemo = new Map(); }
+}
+function loreAnalyseRun(entries, scan, stickyLeft) {
   const byId = new Map(entries.map((e) => [loreId(e), e]));
   const loopOf = new Map();
   (scan?.steps || []).forEach((s) => s.ids.forEach((id) => { if (!loopOf.has(id)) loopOf.set(id, s.loop); }));
@@ -7702,30 +7730,45 @@ function loreAnalyse(entries, scan, stickyLeft = new Map()) {
     pending.push(e);
   });
   // recursion: the entry's key turns up in the text of an entry that got in on an earlier step
-  const sources = (loop) => entries.filter((s) => {
-    const sr = out.get(loreId(s));
-    return !s.preventRecursion && (loop === null ? sr.how : sr.loop !== null && sr.loop < loop);
-  });
-  for (let round = 0; round < 12 && pending.length; round++) {
-    let moved = false;
+  const text = new Map(entries.map((s) => [loreId(s), String(s.content ?? "")]));
+  const canSource = (s) => !s.preventRecursion && out.get(loreId(s)).how;
+  const resolve = (e, cands) => {
+    const r = out.get(loreId(e));
+    const from = [];
+    let key = "";
+    cands.forEach((s) => {
+      const sid = loreId(s);
+      if (sid === r.id) return;
+      const k = loreKeyIn(e, text.get(sid));
+      if (k) { from.push(sid); key = key || k; }
+    });
+    if (!from.length) return false;
+    // nearest step first: the entry that most likely set it off
+    from.sort((x, y) => (out.get(y).loop ?? 1) - (out.get(x).loop ?? 1));
+    r.how = "rec"; r.key = key; r.from = from;
+    if (r.loop === null) r.loop = Math.max(...from.map((f) => out.get(f).loop ?? 1)) + 1;
+    return true;
+  };
+  // With SillyTavern's steps, each entry only needs a look at the steps before its own.
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const e = pending[i], r = out.get(loreId(e));
+    if (r.loop === null || e.excludeRecursion) continue;
+    if (resolve(e, entries.filter((s) => !s.preventRecursion && out.get(loreId(s)).loop !== null && out.get(loreId(s)).loop < r.loop))) pending.splice(i, 1);
+  }
+  // Without them, follow the chain outwards: each round, only the entries placed
+  // in the last round can set off new ones, so every pair is tested once.
+  let frontier = entries.filter(canSource);
+  for (let guard = 0; guard < 400 && frontier.length; guard++) {
+    const placed = [];
     for (let i = pending.length - 1; i >= 0; i--) {
-      const e = pending[i], r = out.get(loreId(e));
-      if (e.excludeRecursion) continue;
-      const from = [];
-      let key = "";
-      sources(r.loop).forEach((s) => {
-        if (loreId(s) === r.id) return;
-        const k = loreKeyIn(e, String(s.content ?? ""));
-        if (k) { from.push(loreId(s)); key = key || k; }
-      });
-      if (!from.length) continue;
-      // nearest step first: the entry that most likely set it off
-      from.sort((a, b) => (out.get(b).loop ?? 1) - (out.get(a).loop ?? 1));
-      r.how = "rec"; r.key = key; r.from = from;
-      if (r.loop === null) r.loop = Math.max(...from.map((f) => out.get(f).loop ?? 1)) + 1;
-      pending.splice(i, 1); moved = true;
+      const e = pending[i];
+      if (out.get(loreId(e)).loop !== null || e.excludeRecursion) continue;
+      if (!frontier.some((s) => loreId(s) !== loreId(e) && loreKeyIn(e, text.get(loreId(s))))) continue;
+      resolve(e, entries.filter(canSource));            // every entry already in that mentions it
+      pending.splice(i, 1);
+      if (!e.preventRecursion) placed.push(e);
     }
-    if (!moved) break;
+    frontier = placed;
   }
   pending.forEach((e) => {
     const r = out.get(loreId(e));
@@ -7782,13 +7825,24 @@ function loreStickyLeft(list, type) {
 }
 loreOn("WORLD_INFO_ACTIVATED", (entries) => {
   if (!loreGen) return;                     // not a real generation (a dry run, a token count)
-  const list = Array.isArray(entries) ? entries : [];
+  const list = Array.isArray(entries) ? entries.slice() : [];
   const scan = loreScan;
+  const gen = loreGen;
+  const id = `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+  const sticky = loreStickyLeft(list, gen.type);
+  gen.recId = id;
+  loreScan = null;
+  // SillyTavern waits for this event before it sends the prompt, so the
+  // working-out happens just after, not in the way of the request.
+  loreBuilding.add(id);
+  setTimeout(() => { try { loreBuildRecord(id, gen, list, scan, sticky); } finally { loreBuilding.delete(id); } }, 0);
+});
+const loreBuilding = new Set();
+function loreBuildRecord(id, gen, list, scan, sticky) {
   const rec = {
-    id: `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
-    t: Date.now(), type: loreGen.type, mes: null, swipe: null, live: true,
+    id, t: Date.now(), type: gen.type, mes: null, swipe: null, live: true,
     steps: scan ? scan.steps.filter((s) => s.ids.length).length : null,
-    entries: loreAnalyse(list, scan, loreStickyLeft(list, loreGen.type)),
+    entries: loreAnalyse(list, scan, sticky),
     skipped: [],
   };
   if (scan) {
@@ -7799,17 +7853,17 @@ loreOn("WORLD_INFO_ACTIVATED", (entries) => {
     });
   }
   // shown straight away, while the reply is still being written
-  loreGen.recId = rec.id;
-  loreScan = null;
   loreSaveRecord(rec);
   loreSel = null;
   loreRefresh();
-});
+}
 function loreRefresh() { if (activeTab === "lore" || saoPanel === "lore" || loreFull) { try { renderRPG(); } catch {} } }
 // a reply arrived: the scan before it was for this reply
-loreOn("MESSAGE_RECEIVED", (mesId, type) => {
+loreOn("MESSAGE_RECEIVED", (mesId, type) => loreAttach(mesId));
+function loreAttach(mesId, tries = 0) {
   if (!loreGen) return;
   const gen = loreGen;
+  if (gen.recId && loreBuilding.has(gen.recId) && tries < 40) { setTimeout(() => loreAttach(mesId, tries + 1), 25); return; }
   if (gen.type === "quiet") return;         // background generation: it isn't this message
   loreGen = null;
   let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
@@ -7824,12 +7878,13 @@ loreOn("MESSAGE_RECEIVED", (mesId, type) => {
   loreSaveRecord(rec);
   if (!loreSel || loreSel === rec.id) loreSel = null;
   loreRefresh();
-});
+}
 // background and impersonate generations never send MESSAGE_RECEIVED: keep their record when they end
 ["GENERATION_ENDED", "GENERATION_STOPPED"].forEach((n) => loreOn(n, () => {
   const gen = loreGen;
-  setTimeout(() => {
+  setTimeout(function done(tries = 0) {
     if (!gen || loreGen !== gen) return;    // the reply arrived, or another generation began
+    if (gen.recId && loreBuilding.has(gen.recId) && tries < 40) { setTimeout(() => done(tries + 1), 25); return; }
     loreGen = null;
     const rec = gen.recId && loreRecords().find((r) => r.id === gen.recId);
     if (!rec) return;
@@ -7943,13 +7998,16 @@ function loreHtml(inFull = false) {
   const skipped = rec.skipped?.length ? `<details class="rpg-lore-skip"><summary>Matched but left out (${rec.skipped.length})</summary>
       ${rec.skipped.map((s) => `<div class="m"><b>${escHtml(s.title)}</b> · ${escHtml(s.w)} · ${s.why === "budget" ? "over the lorebook token budget" : "lost its probability roll"}</div>`).join("")}
     </details>` : "";
-  const q = loreQuery.trim().toLowerCase();
-  return `<div class="rpg-lore">
-    <div class="rpg-notes-row top">
+  // The controls stay at the top while the list scrolls: all of them full screen
+  // and in Lore & Notes only, just the search box and full-screen button in the tab.
+  const whole = inFull || !!uiSettings.loreOnly;
+  const search = rec.entries.length >= LORE_SEARCH_AT
+    ? `<input type="search" id="rpg-lore-search" class="rpg-note-in" placeholder="Search entries, books, keywords" value="${escAttr(loreQuery)}">` : "";
+  const nav = `<div class="rpg-notes-row top">
       <button id="rpg-lore-older" ${at >= recs.length - 1 ? "disabled" : ""} title="Older">‹</button>
       <span class="rpg-lore-which">${escHtml(loreRecLabel(rec))}</span>
       <button id="rpg-lore-newer" ${at <= 0 ? "disabled" : ""} title="Newer">›</button>
-      ${fsBtn}
+      ${whole ? fsBtn : ""}
     </div>
     <div class="rpg-notes-row top">
       <span class="rpg-notes-seg">
@@ -7957,14 +8015,19 @@ function loreHtml(inFull = false) {
       </span>
       ${rec.mes !== null && rec.mes !== undefined ? `<button id="rpg-lore-goto">Go to message</button>` : ""}
     </div>
-    <div class="rpg-notes-meta">${escHtml(sum)}${rec.live ? " · the reply is still being written" : ""}</div>
-    ${rec.entries.length >= LORE_SEARCH_AT ? `<input type="search" id="rpg-lore-search" class="rpg-note-in" placeholder="Search entries, books, keywords" value="${escAttr(loreQuery)}">` : ""}
+    <div class="rpg-notes-meta">${escHtml(sum)}${rec.live ? " · the reply is still being written" : ""}</div>`;
+  const head = whole
+    ? `<div class="rpg-lore-head ${loreSkinKind()}">${nav}${search}</div>`
+    : `${nav}<div class="rpg-lore-head slim ${loreSkinKind()}">${search || `<span class="sp"></span>`}${fsBtn}</div>`;
+  return `<div class="rpg-lore">
+    ${head}
     <div class="rpg-lore-list">${body}</div>
     <p class="rpg-notes-empty" id="rpg-lore-none" style="display:none">No entries match.</p>
     ${skipped}
     ${(uiSettings.skin || "classic") === "sao" && !inFull ? "" : LORE_JUMPS}
   </div>`;
 }
+const loreSkinKind = () => { const sk = uiSettings.skin || "classic"; return sk === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic"; };
 // jump to the top / bottom, shown only when there's somewhere to jump to (SAO's panel has its own)
 const LORE_JUMPS = `<div class="rpg-lore-jumps"><div class="in">
   <button class="rpg-lore-jump up" title="Back to the top"><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.5 7.5L6 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -8138,6 +8201,24 @@ const LORE_CSS = `
 .rpg-lore-acts{display:flex; flex-wrap:wrap; gap:5px}
 .rpg-lore-acts button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
 #rpg-lore-fs{display:inline-grid; place-items:center; min-width:26px}
+/* the controls that follow the list as it scrolls */
+.rpg-lore-head{position:sticky; top:-5px; z-index:4; display:flex; flex-direction:column; gap:5px; margin:-5px -5px 0; padding:5px 5px 6px;
+  backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px)}
+.rpg-lore-head.slim{flex-direction:row; align-items:center; gap:5px; margin:0 -5px; padding:4px 5px 5px}
+.rpg-lore-head.slim .sp{flex:1}
+.rpg-lore-head.slim #rpg-lore-search{flex:1; min-width:0}
+.rpg-lore-head.slim #rpg-lore-fs, .rpg-lore-head #rpg-lore-fs{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 9px; align-self:stretch}
+.rpg-lore-head.classic{background:rgba(10,10,10,.93)}
+.rpg-lore-head.system{background:rgba(6,14,28,.93)}
+.rpg-lore-head.fog{background:rgba(27,28,33,.93)}
+.rpg-lore-head.sao{background:var(--rpg-sao-panel, #f1f0ee)}
+.rpg-sao-body .rpg-lore-head{top:-11px; margin:-11px -16px 0; padding:11px 16px 6px}
+.rpg-sao-body .rpg-lore-head.slim{margin:0 -16px; padding:4px 16px 5px}
+#rpg-lore-full .rpg-lore-head{top:-12px; margin:-12px -14px 0; padding:12px 14px 7px}
+#rpg-lore-full.classic .rpg-lore-head{background:rgba(13,13,13,.95)}
+#rpg-lore-full.system .rpg-lore-head{background:rgba(5,12,24,.95)}
+#rpg-lore-full.fog .rpg-lore-head{background:rgba(32,33,39,.95)}
+#rpg-lore-full.sao .rpg-lore-head{background:rgba(241,240,238,.96)}
 .rpg-lore-jumps{position:sticky; bottom:2px; height:0; z-index:3; pointer-events:none}
 .rpg-lore-jumps .in{position:absolute; right:0; bottom:0; display:flex; flex-direction:column; gap:5px}
 .rpg-lore-jump{width:26px; height:26px; border-radius:50%; padding:0; display:grid; place-items:center; cursor:pointer;
@@ -11086,9 +11167,9 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.3", items: [
+  { build: "2026-11-28.4", items: [
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Step back through earlier replies with the arrows. Kept on this device for the last 20 replies of each chat.",
-    "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for.",
+    "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
     "New option, Lore & Notes only (top of Settings): turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs, for bots that aren't RPGs. Turn it off to get everything back.",
   ] },
   { build: "2026-11-15.8", items: [
