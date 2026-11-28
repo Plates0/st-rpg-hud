@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.14";
+const HUD_BUILD = "2026-11-28.15";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -10080,7 +10080,10 @@ function hudBodyHeight() {
   return classicEditorOpen() ? h + 130 : h;
 }
 function classicEditorOpen() {
-  if (activeTab === "notes" || activeTab === "lore") return true;   // notes get the tall box, for writing; lore, for reading
+  if (activeTab === "notes") return true;          // notes get the tall box, for writing
+  // Lore keeps the box as you sized it (drag the edge to make it taller); in
+  // Lore & Notes only both tabs share the tall box, so switching doesn't jump
+  if (activeTab === "lore" && uiSettings.loreOnly) return true;
   return !!(saoListEdit && (LIST_TAB_KEYS[activeTab] === saoListEdit.key || (activeTab === "quests" && saoListEdit.key === "quests")))
     || (activeTab === "mastery" && Array.isArray(saoMasteryEdit));
 }
@@ -11650,7 +11653,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.14", items: [
+  { build: "2026-11-28.15", items: [
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
