@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.9";
+const HUD_BUILD = "2026-11-28.10";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -3852,11 +3852,14 @@ function fogAccordion(container, opening, ms, done) {
   for (let i = 0; i < N; i++) {
     const strip = el({ position: "absolute", left: "0", top: i ? "100%" : "0", width: `${W}px`, height: `${h}px`,
       transformOrigin: "50% 0", transformStyle: "preserve-3d" });
-    const face = el({ position: "absolute", left: "0", top: "0", width: "100%", height: "100%", overflow: "hidden" });
+    // clip-path as well as overflow: Safari doesn't clip pieces that sit on their
+    // own layer (the Lore tab's pinned controls, say) with overflow alone
+    const face = el({ position: "absolute", left: "0", top: "0", width: "100%", height: "100%", overflow: "hidden", clipPath: "inset(0)", webkitClipPath: "inset(0)" });
     const copy = container.cloneNode(true);
     copy.id = "";
+    copy.classList.add("rpg-fold-copy");
     Object.assign(copy.style, { position: "absolute", left: "0", top: `${-i * h}px`, right: "auto", bottom: "auto", margin: "0",
-      width: `${W}px`, height: `${H}px`, transform: "none", animation: "none", visibility: "visible", zIndex: "0" });
+      width: `${W}px`, height: `${H}px`, transform: "none", animation: "none", visibility: "visible", opacity: "1", zIndex: "0" });
     // the strips facing away darken and the ones facing up catch a little light, so the creases read
     const shade = el({ position: "absolute", left: "0", top: "0", width: "100%", height: "100%", opacity: "0", zIndex: "1",
       background: i % 2 ? "linear-gradient(#000c, #0006)" : "linear-gradient(#ffffff00, #ffffff40)" });
@@ -3878,13 +3881,21 @@ function fogAccordion(container, opening, ms, done) {
   };
   pose(opening ? 1 : 0);
   document.body.appendChild(stage);
+  // the copies start where the panel was scrolled to, not back at the top
+  const scrolled = [...container.querySelectorAll("[data-scroll-key]")].map((x) => [x.dataset.scrollKey, x.scrollTop, x.scrollLeft]).filter(([, t, l]) => t || l);
+  if (scrolled.length) holder.querySelectorAll(".rpg-fold-copy").forEach((copy) => scrolled.forEach(([k, t, l]) => {
+    const x = copy.querySelector(`[data-scroll-key="${CSS.escape(k)}"]`);
+    if (x) { x.scrollTop = t; x.scrollLeft = l; }
+  }));
+  // hidden twice over: Safari can leave bits of a visibility:hidden panel showing
   container.style.visibility = "hidden";
+  container.style.opacity = "0";
   const t0 = performance.now();
   const frame = (now) => {
     const p = Math.min(1, (now - t0) / ms);
     pose(opening ? 1 - p : p);
     if (p < 1) requestAnimationFrame(frame);
-    else { stage.remove(); done(); }
+    else { stage.remove(); container.style.opacity = ""; done(); }
   };
   requestAnimationFrame(frame);
 }
@@ -4279,6 +4290,9 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
   box-sizing:border-box;
   contain: layout paint;
   overflow: hidden;`;
+  // a redraw while the fold is playing (a reply arriving, say) mustn't show
+  // the real panel behind the folding copy
+  if (fogFolding) { container.style.visibility = "hidden"; container.style.opacity = "0"; }
 
   applyHudTypography(container);
   if (SYS) container.style.fontFamily = sysFontStack();
@@ -10392,6 +10406,7 @@ const FOG_CSS = `
 .rpg-fog .fog-dock.open.anim #rpg-fog-dock .fog-star{animation:fogDockTurn .35s ease-out both}
 .rpg-fog .fog-dock.anim:not(.open) #rpg-fog-dock .fog-star{animation:fogDockUnturn .3s ease-out both}
 @keyframes fogDockSpin{to{transform:rotate(360deg)}}
+.rpg-fold-copy *{animation:none !important; transition:none !important; will-change:auto !important}
 /* the HUD folded away: a floating round button, its star tinted by the status */
 .rpg-fog-orb .fog-orb{width:44px; height:44px; border-radius:50%; padding:0; cursor:pointer; display:grid; place-items:center;
   touch-action:none; user-select:none; -webkit-tap-highlight-color:transparent;
@@ -11537,7 +11552,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.9", items: [
+  { build: "2026-11-28.10", items: [
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
