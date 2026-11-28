@@ -182,6 +182,13 @@ function escHtml(s) {
 function escAttr(s) {
   return escHtml(s).replace(/\r/g, "").replace(/\n/g, "&#10;");
 }
+// Look things up inside the HUD rather than across the whole page: SillyTavern's
+// chat can be tens of thousands of elements, and every redraw looks up dozens
+// of the HUD's own pieces. (Anything of the HUD's that lives outside the panel
+// is looked up by id, or from its own root.)
+const hudRoot = () => document.getElementById("rpg-hud-container") || document;
+const hudAll = (sel) => hudRoot().querySelectorAll(sel);
+const hudOne = (sel) => hudRoot().querySelector(sel);
 function escTextarea(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -472,7 +479,7 @@ function bindBlockedSearch(inputId, rowSel, emptyId, showAs = "") {
     blockedBondsQuery = el.value;
     const q = el.value.trim().toLowerCase();
     let shown = 0;
-    document.querySelectorAll(rowSel).forEach((r) => {
+    hudAll(rowSel).forEach((r) => {
       const hit = !q || String(r.dataset.name || "").toLowerCase().includes(q);
       r.style.display = hit ? showAs : "none";
       if (hit) shown++;
@@ -502,6 +509,8 @@ let fogDockOpen = false;     // Gray Fog: the centred menu button's buttons are 
 let fogDockAnim = false;     // play the fan-out once, on the render right after a toggle
 let fogDockOpenedAt = 0;     // keeps the star's slow spin continuous across re-renders
 let scanTimer = null;
+let scanEpoch = 0;                 // bumped by anything that changes how a block reads (settings, edits to older messages)
+function bumpScanEpoch() { scanEpoch++; }
 let charIndex = 0;
 let tabStripScrollLeft = 0; 
 let isSettingsOpen = false;
@@ -522,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-15.7";
+const HUD_BUILD = "2026-11-28.11";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -562,6 +571,10 @@ const defaultUiSettings = {
   minTabY: null,          // where the side tab was slid to: its centre, as a fraction of the screen height
   minLock: false,         // the minimized tab / button can't be moved
   meterIcons: {},         // System and Gray Fog: icons chosen for meters, by meter name (like meterColors)
+  loreOnly: false,        // Lore & Notes only: no RPG state, no prompt changes, just the Lore and Notes tabs
+  statusCorner: false,    // Classic / System / Gray Fog: your current statuses and timers in the top-left corner
+  statusCornerMin: false, // ...and keep them there while the HUD is minimized
+  statusCornerOpen: false, // the corner shows names (true) or just icons (false); tap it to switch
   fontPreset: "retro_mono",
   fontFamily: "'Courier New', Courier, monospace",
   fontScale: 1.0,
@@ -614,6 +627,7 @@ function resetUiSettings(e) {
 }
 
 function saveUiSettings() {
+  try { bumpScanEpoch(); } catch {}
   try {
     localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify(uiSettings));
   } catch {}
@@ -778,10 +792,10 @@ function wordDiffHtml(a, b, style) {
   const ops = wordDiff(a, b);
   if (!ops) return `${escHtml(b)}`;
   const del = style === "toast"
-    ? (w) => `<span style="text-decoration:line-through; color:#ffd6cf; background:rgba(0,0,0,.18); padding:0 2px; border-radius:2px;">${escHtml(w)}</span>`
+    ? (w) => `<span class="rpg-wdt-del">${escHtml(w)}</span>`
     : (w) => `<del class="rpg-wd-del">${escHtml(w)}</del>`;
   const ins = style === "toast"
-    ? (w) => `<b style="color:#e4ffd9; background:rgba(255,255,255,.14); padding:0 2px; border-radius:2px;">${escHtml(w)}</b>`
+    ? (w) => `<b class="rpg-wdt-ins">${escHtml(w)}</b>`
     : (w) => `<ins class="rpg-wd-ins">${escHtml(w)}</ins>`;
 
   const CTX = 3;
@@ -1674,16 +1688,29 @@ function parseBondValue(v) {
 }
 
 // --- BOND LEDGER ---
+// Names repeat endlessly (every bond in every reply of a long chat), so the
+// cleaned forms are remembered rather than worked out again each time.
+const bondNameMemo = new Map();
 function bondBaseName(n) {
-  return String(n ?? "")
+  const raw = String(n ?? "");
+  let v = bondNameMemo.get(raw);
+  if (v !== undefined) return v;
+  v = raw
     .replace(/[\(\[\{].*$/, " ")      // "Alice (Battle Form)" -> "Alice"
     .replace(/\s*[-–—:]\s.*$/, " ")   // "Alice - Awakened"    -> "Alice"
     .replace(/\s+/g, " ")
     .trim();
+  if (bondNameMemo.size > 4000) bondNameMemo.clear();
+  bondNameMemo.set(raw, v);
+  return v;
 }
 
+const bondNormMemo = new Map();
 function normBondName(n) {
-  return bondBaseName(n).toLowerCase();
+  const raw = String(n ?? "");
+  let v = bondNormMemo.get(raw);
+  if (v === undefined) { v = bondBaseName(raw).toLowerCase(); if (bondNormMemo.size > 4000) bondNormMemo.clear(); bondNormMemo.set(raw, v); }
+  return v;
 }
 
 function upsertBond(list, name, value) {
@@ -1814,6 +1841,7 @@ function refreshHistoryMemory(chat, chatKey) {
 
 function invalidateHistoryMemory() {
   historyMemoryKey = null;
+  try { bumpScanEpoch(); } catch {}
 }
 
 function mergeBondLedger(prevList, parsedList) {
@@ -2455,7 +2483,7 @@ function charIndexFor(type, i) {
 }
 
 function bindJumpLinks() {
-  const els = document.querySelectorAll(".rpg-jump");
+  const els = hudAll(".rpg-jump");
   els.forEach((el) => {
     el.onclick = (e) => {
       e.preventDefault();
@@ -2875,11 +2903,11 @@ function renderBondsTab() {
 // Read the live inputs back into state WITHOUT re-rendering (keeps focus)
 function readBondInputs() {
   if (!Array.isArray(rpgState.bonds)) return;
-  document.querySelectorAll(".rpg-bond-name").forEach((el) => {
+  hudAll(".rpg-bond-name").forEach((el) => {
     const i = Number(el.dataset.i);
     if (rpgState.bonds[i]) rpgState.bonds[i].name = el.value;
   });
-  document.querySelectorAll(".rpg-bond-val").forEach((el) => {
+  hudAll(".rpg-bond-val").forEach((el) => {
     const i = Number(el.dataset.i);
     if (rpgState.bonds[i]) {
       rpgState.bonds[i].bond = clamp(parseBondValue(el.value), Number.NEGATIVE_INFINITY, 101);
@@ -2981,12 +3009,12 @@ function bindBondsTab() {
       if (!Array.isArray(rpgState.bonds)) rpgState.bonds = [];
       rpgState.bonds.push({ name: "", bond: 0 });
       renderRPG();
-      const inputs = document.querySelectorAll(".rpg-bond-name");
+      const inputs = hudAll(".rpg-bond-name");
       inputs[inputs.length - 1]?.focus();
     };
   }
 
-  document.querySelectorAll(".rpg-bond-del").forEach((el) => {
+  hudAll(".rpg-bond-del").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       readBondInputs();
@@ -2996,7 +3024,7 @@ function bindBondsTab() {
     };
   });
 
-  document.querySelectorAll(".rpg-bond-name, .rpg-bond-val").forEach((el) => {
+  hudAll(".rpg-bond-name, .rpg-bond-val").forEach((el) => {
     el.onclick = (e) => e.stopPropagation();
   });
 }
@@ -3119,7 +3147,7 @@ function renderTimersTab() {
 
 function readTimerInputs() {
   if (!Array.isArray(rpgState.timers)) return;
-  document.querySelectorAll(".rpg-timer-name").forEach((el) => {
+  hudAll(".rpg-timer-name").forEach((el) => {
     const i = Number(el.dataset.i);
     if (!rpgState.timers[i]) return;
     const raw = String(el.value || "").trim();
@@ -3128,7 +3156,7 @@ function readTimerInputs() {
     rpgState.timers[i].owner = looksOwned ? raw.slice(0, slash).trim() : "";
     rpgState.timers[i].name = looksOwned ? raw.slice(slash + 1).trim() : raw;
   });
-  document.querySelectorAll(".rpg-timer-val").forEach((el) => {
+  hudAll(".rpg-timer-val").forEach((el) => {
     const i = Number(el.dataset.i);
     const t = rpgState.timers[i];
     if (!t) return;
@@ -3138,7 +3166,7 @@ function readTimerInputs() {
     t.value = mins !== null && mins > 0 ? deadlineText(nowWorldMinutes() + mins) : typed;
     el.dataset.shown = typed;
   });
-  document.querySelectorAll(".rpg-timer-kind").forEach((el) => {
+  hudAll(".rpg-timer-kind").forEach((el) => {
     const i = Number(el.dataset.i);
     if (rpgState.timers[i]) rpgState.timers[i].kind = String(el.value || "CD").toUpperCase();
   });
@@ -3207,12 +3235,12 @@ function bindTimersTab() {
       if (!Array.isArray(rpgState.timers)) rpgState.timers = [];
       rpgState.timers.push({ owner: "", name: "", value: "1/1", kind: "CD" });
       renderRPG();
-      const inputs = document.querySelectorAll(".rpg-timer-name");
+      const inputs = hudAll(".rpg-timer-name");
       inputs[inputs.length - 1]?.focus();
     };
   }
 
-  document.querySelectorAll(".rpg-timer-del").forEach((el) => {
+  hudAll(".rpg-timer-del").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       readTimerInputs();
@@ -3222,7 +3250,7 @@ function bindTimersTab() {
     };
   });
 
-  document.querySelectorAll(".rpg-timer-name, .rpg-timer-val, .rpg-timer-kind").forEach((el) => {
+  hudAll(".rpg-timer-name, .rpg-timer-val, .rpg-timer-kind").forEach((el) => {
     el.onclick = (e) => e.stopPropagation();
   });
 }
@@ -3274,7 +3302,7 @@ function purgeBondsFromHistory(names) {
 
     const next = stripBondsFromText(msg.mes, keys);
     if (next !== msg.mes) {
-      msg.mes = next;
+      msg.mes = next; bumpScanEpoch();
       changed++;
     }
     // alternate swipes hold their own copy of the block
@@ -3363,7 +3391,7 @@ function purgeTimersFromHistory(list) {
 
     const next = stripTimersFromText(msg.mes, keys);
     if (next !== msg.mes) {
-      msg.mes = next;
+      msg.mes = next; bumpScanEpoch();
       changed++;
     }
     // alternate swipes hold their own copy of the block
@@ -3515,7 +3543,7 @@ function writeStateBackToChatMessage(stateObj, opts = {}) {
   if (opts.oocNote) notes = notes.filter((l) => !l.startsWith(OOC_PREFIX)).concat(opts.oocNote);
   if (notes.length) finalString = finalString.replace(/<\/rpg_state>\s*$/i, `${notes.join("\n")}\n</rpg_state>`);
 
-  msg.mes = msg.mes.replace(regex, finalString);
+  msg.mes = msg.mes.replace(regex, finalString); bumpScanEpoch();
 
   try { window.saveChat?.(); } catch (e) { console.warn("RPG HUD: saveChat failed", e); }
   return true;
@@ -3824,11 +3852,14 @@ function fogAccordion(container, opening, ms, done) {
   for (let i = 0; i < N; i++) {
     const strip = el({ position: "absolute", left: "0", top: i ? "100%" : "0", width: `${W}px`, height: `${h}px`,
       transformOrigin: "50% 0", transformStyle: "preserve-3d" });
-    const face = el({ position: "absolute", left: "0", top: "0", width: "100%", height: "100%", overflow: "hidden" });
+    // clip-path as well as overflow: Safari doesn't clip pieces that sit on their
+    // own layer (the Lore tab's pinned controls, say) with overflow alone
+    const face = el({ position: "absolute", left: "0", top: "0", width: "100%", height: "100%", overflow: "hidden", clipPath: "inset(0)", webkitClipPath: "inset(0)" });
     const copy = container.cloneNode(true);
     copy.id = "";
+    copy.classList.add("rpg-fold-copy");
     Object.assign(copy.style, { position: "absolute", left: "0", top: `${-i * h}px`, right: "auto", bottom: "auto", margin: "0",
-      width: `${W}px`, height: `${H}px`, transform: "none", animation: "none", visibility: "visible", zIndex: "0" });
+      width: `${W}px`, height: `${H}px`, transform: "none", animation: "none", visibility: "visible", opacity: "1", zIndex: "0" });
     // the strips facing away darken and the ones facing up catch a little light, so the creases read
     const shade = el({ position: "absolute", left: "0", top: "0", width: "100%", height: "100%", opacity: "0", zIndex: "1",
       background: i % 2 ? "linear-gradient(#000c, #0006)" : "linear-gradient(#ffffff00, #ffffff40)" });
@@ -3850,13 +3881,21 @@ function fogAccordion(container, opening, ms, done) {
   };
   pose(opening ? 1 : 0);
   document.body.appendChild(stage);
+  // the copies start where the panel was scrolled to, not back at the top
+  const scrolled = [...container.querySelectorAll("[data-scroll-key]")].map((x) => [x.dataset.scrollKey, x.scrollTop, x.scrollLeft]).filter(([, t, l]) => t || l);
+  if (scrolled.length) holder.querySelectorAll(".rpg-fold-copy").forEach((copy) => scrolled.forEach(([k, t, l]) => {
+    const x = copy.querySelector(`[data-scroll-key="${CSS.escape(k)}"]`);
+    if (x) { x.scrollTop = t; x.scrollLeft = l; }
+  }));
+  // hidden twice over: Safari can leave bits of a visibility:hidden panel showing
   container.style.visibility = "hidden";
+  container.style.opacity = "0";
   const t0 = performance.now();
   const frame = (now) => {
     const p = Math.min(1, (now - t0) / ms);
     pose(opening ? 1 - p : p);
     if (p < 1) requestAnimationFrame(frame);
-    else { stage.remove(); done(); }
+    else { stage.remove(); container.style.opacity = ""; done(); }
   };
   requestAnimationFrame(frame);
 }
@@ -4098,7 +4137,26 @@ function saveEditor() {
 }
 
 // --- 4. UI RENDERER ---
+// Each skin's stylesheet lives in <head>, added once and switched on or off
+// with the skin. (Writing a <style> into the panel on every redraw made the
+// browser re-read it and re-style the whole page, chat included, each time.)
+function skinCss(which) {
+  for (const [id, css] of [["rpg-classic-css", CLASSIC_ED_CSS], ["rpg-sao-style", SAO_CSS]]) {
+    let el = document.getElementById(id);
+    if (el && el.parentNode !== document.head) { el.remove(); el = null; }
+    if (!el) {
+      el = document.createElement("style");
+      el.id = id;
+      el.textContent = css.replace(/^\s*<style[^>]*>/, "").replace(/<\/style>\s*$/, "");
+      document.head.appendChild(el);
+    }
+    const want = (id === "rpg-sao-style") === (which === "sao");
+    if (el.disabled === want) el.disabled = !want;
+  }
+}
+
 function renderClassicSkin() {
+  try { skinCss("classic"); } catch {}
   let container = document.getElementById("rpg-hud-container");
   if (!container) {
     container = document.createElement("div");
@@ -4122,12 +4180,16 @@ function renderClassicSkin() {
   const FONT_FAMILY = uiSettings.fontFamily || "'Courier New', Courier, monospace";
   const FONT_SIZE = `${0.9 * hudFontScale()}em`;
 
-  let latest = { status: "nochat", label: "", detail: "" };
-  try {
-    const context = SillyTavern.getContext();
-    const chat = context?.chat;
-    latest = updateLatestStatusAndToast(chat);
-  } catch {}
+  const LO = !!uiSettings.loreOnly;   // Lore & Notes only
+  if (LO && !["lore", "notes"].includes(activeTab)) activeTab = "lore";
+  let latest = { status: "nochat", label: LO ? "Lore & Notes" : "", detail: "" };
+  if (!LO) {
+    try {
+      const context = SillyTavern.getContext();
+      const chat = context?.chat;
+      latest = updateLatestStatusAndToast(chat);
+    } catch {}
+  }
 
   if (isMinimized) {
       const dot = indicatorColor(latest?.status);
@@ -4228,6 +4290,9 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
   box-sizing:border-box;
   contain: layout paint;
   overflow: hidden;`;
+  // a redraw while the fold is playing (a reply arriving, say) mustn't show
+  // the real panel behind the folding copy
+  if (fogFolding) { container.style.visibility = "hidden"; container.style.opacity = "0"; }
 
   applyHudTypography(container);
   if (SYS) container.style.fontFamily = sysFontStack();
@@ -4331,7 +4396,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
     }
 
     if (saoMeterEdit && meterEditIdx !== charIndex) saoMeterEdit = null;   // switched character: drop the draft
-    const meterEditorHtml = saoMeterEdit ? `${CLASSIC_ED_CSS}<div class="rpg-c-ed rpg-c-medit">${saoMetersSection(display)}</div>` : "";
+    const meterEditorHtml = saoMeterEdit ? `<div class="rpg-c-ed rpg-c-medit">${saoMetersSection(display)}</div>` : "";
     const hasMeters = Array.isArray(display.meters) && display.meters.length > 0;
     const metersHtml = saoMeterEdit ? meterEditorHtml
       : hasMeters ? renderMeters(display.meters, true)
@@ -4376,6 +4441,12 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         </div>
 
         <div data-scroll-key="c:settings" style="flex:1; overflow:auto; padding-right:4px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:${LO ? "6" : "12"}px; background:rgba(255,255,255,0.05); padding:8px; border-radius:4px;">
+            <span title="Turns off everything to do with RPG state (reading replies, the status window, prompt changes) and keeps only the Lore and Notes tabs. For bots that aren't RPGs.">Lore &amp; Notes only</span>
+            <input type="checkbox" id="rpg-settings-loreonly" ${LO ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
+          </div>
+          ${LO ? `<div style="font-size:0.72em; color:#888; margin-bottom:12px; line-height:1.3;">RPG features are off: replies aren't read, nothing is added to the prompt, and only Lore and Notes are shown. Turn this off to get everything back.</div>` : ""}
+          <div${LO ? ' style="display:none"' : ""}>
           <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Actions</div>
 
           <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:12px;">
@@ -4470,6 +4541,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
           </div>`}
         </div>`; })() : ""}
 
+          </div>
         <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Appearance</div>
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
           <span style="font-size:0.8em; color:#ddd;" title="Stop the minimized tab (or Gray Fog's round button) from being moved">Lock minimized tab position</span>
@@ -4477,6 +4549,14 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         </div>
         ${(() => { const moved = Number.isFinite(uiSettings.minTabY) || !!uiSettings.fogOrbPos;
           return `<button id="rpg-settings-minreset" style="width:100%; background:#222; border:1px solid #555; color:#ddd; padding:6px; margin-bottom:6px; cursor:pointer;${moved ? "" : " opacity:.45;"}" ${moved ? "" : "disabled"} title="Put the minimized tab (and Gray Fog's round button) back where they started">⇕ Reset minimized tab position</button>`; })()}
+        <div style="display:${LO ? "none" : "flex"}; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
+          <span style="font-size:0.8em; color:#ddd;" title="Your current statuses, buffs, debuffs and timers as small icons in the top-left corner. Tap them to show names and time left.">Show status in the top-left corner</span>
+          <input type="checkbox" id="rpg-settings-sc" ${uiSettings.statusCorner ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
+        </div>
+        <div style="display:${LO ? "none" : "flex"}; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; padding-left:12px;${uiSettings.statusCorner ? "" : " opacity:.45;"}">
+          <span style="font-size:0.8em; color:#ddd;" title="Off: only while the HUD is open. On: also while it's minimized.">Keep it showing when minimized</span>
+          <input type="checkbox" id="rpg-settings-scmin" ${uiSettings.statusCornerMin ? "checked" : ""} ${uiSettings.statusCorner ? "" : "disabled"} style="cursor:pointer; width:18px; height:18px;">
+        </div>
         <button id="rpg-settings-transfer" style="width:100%; background:#222; border:1px solid #555; color:#ddd; padding:6px; margin-bottom:6px; cursor:pointer;" title="Copy all your HUD settings as a code, or paste one in">⇄ Transfer settings (copy / paste)</button>
         <button id="rpg-settings-reset" style="width:100%; background:#222; border:1px solid #555; color:#ddd; padding:6px; margin-bottom:6px; cursor:pointer;">↺ Reset settings to defaults</button>
         <button id="rpg-settings-resetlayout" style="width:100%; background:#222; border:1px solid #555; color:#ddd; padding:6px; margin-bottom:10px; cursor:pointer;">✥ Reset SAO layout</button>
@@ -4523,6 +4603,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         <div style="font-size:0.7em; color:#888; margin-top:4px; line-height:1.3;">Drag the panel's left edge for width, the bottom edge for height, or the bottom-left corner for both. Dragging the width snaps to the size where the tabs fit exactly.</div>
         </div>
 
+          <div${LO ? ' style="display:none"' : ""}>
           <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Notes</div>
           <div style="font-size:0.75em; color:#777; line-height:1.3;">
             • HP/MP dropdown appears if values are strings like: <span style="color:#bbb;">"260 ((100+100)*1.3)"</span><br>
@@ -4533,6 +4614,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
             🟡 = Broken rpg_state.<br>
             🔴 = rpg_state in user message.<br>
             ⚪ = No rpg_state.
+          </div>
           </div>
         </div>
       </div>
@@ -4549,7 +4631,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 
     container.innerHTML = `
     ${SYS ? emblemLayersHtml() : ""}
-    ${SYS ? sysTopHtml({ root, display, type, isVehicle, latest, latestTitle, hpLabel, coin, time, meterEditorHtml }) : `
+    ${LO ? loreOnlyHeadHtml(SYS, borderColor) : SYS ? sysTopHtml({ root, display, type, isVehicle, latest, latestTitle, hpLabel, coin, time, meterEditorHtml }) : `
 	<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px; padding-bottom:5px; border-bottom:1px solid ${borderColor}; min-height:24px;">
 	  <div style="display:flex; align-items:center; gap:6px; min-width:0;">
 	    <span style="font-size:1.2em;">${icon}</span>
@@ -4611,6 +4693,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
     `}
 
       <div id="rpg-tab-strip" data-scroll-key="c:strip" style="display:flex; overflow-x:auto; white-space:nowrap; gap:2px; border-bottom:1px solid ${SYS ? "rgba(var(--t-143_208_255, 143,208,255),0.35)" : "#555"}; margin-bottom:5px; padding-bottom:2px; scrollbar-gutter:stable;">
+        ${LO ? `<div id="tab-lore" style="${tabStyle("lore")}">Lore</div><div id="tab-notes" style="${tabStyle("notes")}">Notes</div>` : `
         <div id="tab-party" style="${tabStyle("party")}">Party</div>
 		<div id="tab-bonds" style="${tabStyle("bonds")}">Bonds</div>
 	    <div id="tab-timers" style="${tabStyle("timers")}">Timers</div>
@@ -4621,10 +4704,10 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         <div id="tab-quest" style="${tabStyle("quests")}">Quest</div>
         <div id="tab-env" style="${tabStyle("env")}">Environment</div>
         <div id="tab-log" style="${tabStyle("log")}">Log</div>
-        <div id="tab-notes" style="${tabStyle("notes")}">Notes</div>
+        <div id="tab-lore" style="${tabStyle("lore")}">Lore</div>
+        <div id="tab-notes" style="${tabStyle("notes")}">Notes</div>`}
       </div>
 
-      ${CLASSIC_ED_CSS}
       <div data-scroll-key="c:body:${activeTab}" style="height: ${hudBodyHeight()}px; overflow-y: auto; font-size: 0.8em; padding:5px; background:${SYS ? "rgba(var(--t-4_12_24, 4,12,24),0.55); border:1px solid rgba(var(--t-143_208_255, 143,208,255),0.22)" : "rgba(0,0,0,0.3)"}; scrollbar-gutter:${activeTab === "log" ? "auto" : "stable"};">
         ${activeTab === "party" ? renderPartyTab() : ""}
         ${activeTab === "log" ? classicLogHtml() : ""}
@@ -4636,10 +4719,11 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         ${activeTab === "mastery" ? classicMasteryHtml(masteries) : ""}
         ${activeTab === "quests" ? classicQuestHtml() : ""}
         ${activeTab === "env" ? makeList(rpgState.env_effects, "No Environmental Effects") : ""}
+        ${activeTab === "lore" ? loreHtml() : ""}
         ${activeTab === "notes" ? notesHtml() : ""}
       </div>
 
-      ${renderEnemySummary()}
+      ${LO ? "" : renderEnemySummary()}
 
     <div class="rpg-c-btns${FOG ? ` fog-dock${fogDockOpen || isSettingsOpen || classicInfo ? " open" : ""}${fogDockAnim ? " anim" : ""}` : ""}" style="
 	  position:absolute; left:10px; bottom:8px;
@@ -4652,12 +4736,17 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 	    box-sizing:border-box;
 	  ">${ico("⚙️", "gear")}</button>
 	
-	  <button id="rpg-scan-btn" title="Scan" style="
+	  ${LO ? `<button id="rpg-lore-report-btn" title="Lore report: every entry in the latest reply and why it got in, to copy" style="
+	    background:#333; border:1px solid #777; color:#fff;
+	    cursor:pointer; width:34px; height:26px;
+	    display:flex; align-items:center; justify-content:center;
+	    box-sizing:border-box;
+	  ">${ico("📋", "report")}</button>` : `<button id="rpg-scan-btn" title="Scan" style="
 	    background:#333; border:1px solid #C0A040; color:#fff;
 	    cursor:pointer; width:34px; height:26px;
 	    display:flex; align-items:center; justify-content:center;
 	    box-sizing:border-box;
-	  ">↻</button>
+	  ">↻</button>`}
 	  ${FOG ? `<button id="rpg-fog-dock" title="${fogDockOpen ? "Close the menu" : "Menu"}" aria-expanded="${fogDockOpen}">
 	    <svg viewBox="0 0 24 24" aria-hidden="true"${fogDockOpen ? ` style="animation-delay:-${Date.now() - fogDockOpenedAt}ms"` : ""}><g class="fog-star">
 	      <path d="M12 2.5 L13.6 10.4 L21.5 12 L13.6 13.6 L12 21.5 L10.4 13.6 L2.5 12 L10.4 10.4 Z" fill="currentColor"/>
@@ -4678,7 +4767,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 	</div>
 
 
-      ${SYS ? "" : `<div style="position:absolute; right:10px; bottom:10px; font-size:0.8em; color:#FFD700;">💰 ${escHtml(coin)}</div>`}
+      ${SYS || LO ? "" : `<div style="position:absolute; right:10px; bottom:10px; font-size:0.8em; color:#FFD700;">💰 ${escHtml(coin)}</div>`}
 
       <div id="rpg-resize-left" class="rpg-resize" data-resize="w" title="Drag to change the width"
         style="position:absolute; left:0; top:0; bottom:14px; width:9px;
@@ -4858,8 +4947,11 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
     bind("tab-quest", () => switchTab("quests"));
     bind("tab-env", () => switchTab("env"));
     bind("tab-log", () => switchTab("log"));
+    bind("tab-lore", () => switchTab("lore"));
+    bind("rpg-lore-report-btn", () => openLoreReport());
     bind("tab-notes", () => switchTab("notes"));
     if (activeTab === "notes") bindNotes(container);
+    if (activeTab === "lore") bindLore(container);
     classicBindLog();
     classicBindEditors();
     classicBindInfo();
@@ -4875,7 +4967,7 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
         }
         renderRPG();
         if (el.hasAttribute("data-meter-add")) {
-          requestAnimationFrame(() => { const n = document.querySelectorAll(".rpg-sao-m-name"); n[n.length - 1]?.focus(); });
+          requestAnimationFrame(() => { const n = hudAll(".rpg-sao-m-name"); n[n.length - 1]?.focus(); });
         }
       };
     });
@@ -4952,7 +5044,7 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
 	    if (window.toastr) hudToast.info("Bond blocklist cleared for this chat.");
 	    checkMessage();
 	  };
-	  document.querySelectorAll(".rpg-settings-unblock-one").forEach((el) => {
+	  hudAll(".rpg-settings-unblock-one").forEach((el) => {
 	    el.onclick = (e) => {
 	      e.stopPropagation();
 	      const one = blockedBondList().find((b) => b.key === el.dataset.key);
@@ -4970,6 +5062,12 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
 	    uiSettings.minTabY = null; uiSettings.fogOrbPos = null; saveUiSettings(); renderRPG();
 	    if (window.toastr) hudToast.success("The minimized tab is back in its usual spot.");
 	  };
+	  const loEl = document.getElementById("rpg-settings-loreonly");
+	  if (loEl) { loEl.onclick = (e) => e.stopPropagation(); loEl.onchange = () => setLoreOnly(loEl.checked); }
+	  const scEl = document.getElementById("rpg-settings-sc");
+	  if (scEl) { scEl.onclick = (e) => e.stopPropagation(); scEl.onchange = () => { uiSettings.statusCorner = scEl.checked; saveUiSettings(); renderRPG(); }; }
+	  const scmEl = document.getElementById("rpg-settings-scmin");
+	  if (scmEl) { scmEl.onclick = (e) => e.stopPropagation(); scmEl.onchange = () => { uiSettings.statusCornerMin = scmEl.checked; saveUiSettings(); renderRPG(); }; }
 	  const trEl = document.getElementById("rpg-settings-transfer");
 	  if (trEl) trEl.onclick = openTransferDialog;
 	  const resetEl = document.getElementById("rpg-settings-reset");
@@ -5103,10 +5201,39 @@ function coreStateOf(inner) {
   return st;
 }
 
+// Parse every older reply's block a few at a time while the page is idle,
+// newest first, so opening the Log (or Undo) doesn't have to do it all at once.
+let warmJob = 0;
+function warmTurnCache(chat) {
+  if (!Array.isArray(chat) || uiSettings.loreOnly) return;
+  const job = ++warmJob;
+  let i = chat.length - 1;
+  const stop = Math.max(0, chat.length - 1000);      // the parse cache holds about 600 blocks: warm the newest
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(() => fn({ timeRemaining: () => 8 }), 60));
+  const step = (dl) => {
+    if (job !== warmJob) return;                     // another chat opened: stop
+    const t0 = performance.now();
+    while (i >= stop && (dl.timeRemaining() > 2 || performance.now() - t0 < 4)) {
+      const msg = chat[i--];
+      if (!msg || msg.is_user || typeof msg.mes !== "string") continue;
+      const inner = rpgInnerFromMessage(msg.mes);
+      if (inner && !turnParseCache.has(inner)) coreStateOf(inner);
+      if (performance.now() - t0 > 8) break;
+    }
+    if (i >= stop) idle(step, { timeout: 2000 });
+  };
+  idle(step, { timeout: 2000 });
+}
+
 // every AI message with a parseable block, oldest first
+let turnsMemo = { chat: null, sig: "", out: [] };
 function rpgTurnsOf(chat) {
+  if (!Array.isArray(chat)) return [];
+  // called several times per redraw (undo, locks, the log): only re-read the chat when it changed
+  const last = chat[chat.length - 1];
+  const sig = `${chat.length}|${String(last?.mes ?? "").length}|${last?.swipe_id ?? ""}|${scanEpoch}`;
+  if (turnsMemo.chat === chat && turnsMemo.sig === sig && turnsMemo.lastMes === last?.mes) return turnsMemo.out.slice();
   const out = [];
-  if (!Array.isArray(chat)) return out;
   chat.forEach((msg, i) => {
     if (!msg || msg.is_user || typeof msg.mes !== "string") return;
     const inner = rpgInnerFromMessage(msg.mes);
@@ -5114,7 +5241,8 @@ function rpgTurnsOf(chat) {
     const st = coreStateOf(inner);
     if (st) out.push({ idx: i, inner, state: st });
   });
-  return out;
+  turnsMemo = { chat, sig, out, lastMes: last?.mes };
+  return out.slice();
 }
 
 const tNum = (v) => { const n = barValue(v); return Number.isFinite(n) ? n : null; };
@@ -5453,24 +5581,39 @@ function applyTurnUndo(b, a, u) {
 
 // newest first; each entry is one AI message that had a block
 let turnLogCache = { sig: "", turns: [] };
+let turnDiffCache = new Map();
 function buildTurnLog(chat) {
   const turns = rpgTurnsOf(chat);
   const sig = `${currentChatKey(SillyTavern.getContext())}|${turns.length}|${turns.map((t) => t.inner.length).join(",")}`;
   if (sig === turnLogCache.sig) return turnLogCache.turns;
 
   const out = [];
+  const pairs = new Map();
   for (let i = 1; i < turns.length; i++) {
-    const changes = diffTurn(turns[i - 1].state, turns[i].state);
-    const wt = turns[i].state.world_time || {};
-    out.push({
-      idx: turns[i].idx,
+    // A turn's changes are worked out the first time something reads them:
+    // the log only shows the newest 20, and a new reply only adds one turn,
+    // so every older pair is diffed once (or never, if it's never shown).
+    const pk = `${turns[i].idx}|${turns[i - 1].inner.length}|${turns[i].inner.length}`;
+    const prev = turns[i - 1], cur = turns[i];
+    let had = turnDiffCache.get(pk);
+    if (had && (had.a !== prev.inner || had.b !== cur.inner)) had = null;
+    const slot = had || { a: prev.inner, b: cur.inner, list: null };
+    pairs.set(pk, slot);
+    const wt = cur.state.world_time || {};
+    const t = {
+      idx: cur.idx,
       n: i,
       when: `${worldWeekday(wt) ? worldWeekday(wt) + " " : ""}${wt.month || "?"} ${wt.day ?? "?"} ${wt.clock ? showClock(wt.clock) : ""}`.trim(),
-      where: turns[i].state.location || "",
-      changes,
+      where: cur.state.location || "",
+    };
+    Object.defineProperty(t, "changes", {
+      enumerable: true,
+      get() { if (!slot.list) slot.list = diffTurn(prev.state, cur.state); return slot.list; },
     });
+    out.push(t);
   }
   out.reverse();
+  turnDiffCache = pairs;                  // keep only what this chat still has
   turnLogCache = { sig, turns: out };
   return out;
 }
@@ -5500,10 +5643,200 @@ function setSkin(name) {
 }
 
 function renderRPG() {
-  if ((uiSettings.skin || "classic") === "sao") return renderSaoSkin();
+  if ((uiSettings.skin || "classic") === "sao") {
+    const o = renderSaoSkin();
+    try { renderStatusCorner(); } catch {}
+    try { renderLoreFull(); } catch (e) { console.warn("RPG HUD: lore full screen failed", e); }
+    return o;
+  }
   const out = renderClassicSkin();
   try { fitHudToScreen(); } catch (e) { console.warn("RPG HUD: fit to screen failed", e); }
+  try { renderStatusCorner(); } catch (e) { console.warn("RPG HUD: status corner failed", e); }
+  try { renderLoreFull(); } catch (e) { console.warn("RPG HUD: lore full screen failed", e); }
   return out;
+}
+
+// ---- status corner (Classic, System, Gray Fog) ----
+// Your current statuses and running timers as small tiles in the top-left
+// corner, like the SAO overlay's status chips. Off by default. Tap it to
+// switch between icons only and icons with names and time left.
+const SC_FALLBACK = { DEBUFF: "#ff9800", BUFF: "#69f0ae", DOOM: "#ff5252", EVENT: "#ce93d8", CD: "#90caf9", STATUS: "#b0bec5" };
+// Classic's tiles are filled, so they take deeper colours that white icons show up on
+const SC_TILE = { DEBUFF: "#a86a1c", BUFF: "#3a8f5c", DOOM: "#b3261e", EVENT: "#7b4db3", CD: "#3b6f9e", STATUS: "#5f6b77" };
+const SC_KIND_RANK = { STATUS: 0, DEBUFF: 1, BUFF: 2, DOOM: 3, EVENT: 4, CD: 5 };
+
+function scLighten(hex, f) {
+  const m = String(hex).match(/^#([0-9a-f]{6})$/i);
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  const ch = (v) => Math.round(v + (255 - v) * f).toString(16).padStart(2, "0");
+  return `#${ch(n >> 16)}${ch((n >> 8) & 255)}${ch(n & 255)}`;
+}
+
+function scShortTime(info) {
+  if (!info) return "";
+  const lab = String(info.label || "");
+  if (info.mode === "turns") return (lab.match(/^-?\d+/) || [""])[0] + "t";
+  if (info.mode === "charges") return (lab.match(/^-?\d+/) || [""])[0] + "\u00D7";
+  if (info.mode === "time") return lab.split(" ")[0];
+  return lab.length > 5 ? lab.slice(0, 4) + "\u2026" : lab;
+}
+
+// The player's statuses, then their running timers. A buff or debuff timer
+// with the same effect as a status is folded into it, adding its time.
+function statusCornerItems() {
+  const items = [];
+  const byKey = new Map();
+  const keyOf = (label) => {
+    const n = BLK_STATUS.findIndex((b) => b.re.test(label));
+    return n >= 0 ? `icon${n}` : label.toLowerCase();
+  };
+  (Array.isArray(rpgState?.status_effects) ? rpgState.status_effects : []).forEach((x) => {
+    const label = String(x ?? "").trim();
+    if (!label || BLK_NO_STATUS.test(label)) return;
+    const k = keyOf(label);
+    if (byKey.has(k)) return;
+    const it = { label, kind: "STATUS", info: null };
+    byKey.set(k, it); items.push(it);
+  });
+  const playerKey = normBondName(rpgState?.name);
+  (Array.isArray(rpgState?.timers) ? rpgState.timers : []).forEach((t) => {
+    const label = String(t?.name || "").trim();
+    if (!label) return;
+    const owner = String(t?.owner || "").trim();
+    const mine = !owner || /\{\{\s*user\s*\}\}/i.test(owner) || (playerKey && normBondName(owner) === playerKey);
+    if (!mine) return;
+    const info = timerInfo(t);
+    if (info.done) return;
+    const kind = SC_FALLBACK[info.kind] ? info.kind : "CD";
+    if (kind === "BUFF" || kind === "DEBUFF") {
+      const k = keyOf(label);
+      const had = byKey.get(k);
+      if (had && !had.info) { had.info = info; had.tkind = kind; return; }
+      if (had) return;
+      const it = { label, kind, info };
+      byKey.set(k, it); items.push(it);
+      return;
+    }
+    items.push({ label, kind, info, timer: true });
+  });
+  return items.sort((a, b) => (SC_KIND_RANK[a.kind] ?? 9) - (SC_KIND_RANK[b.kind] ?? 9)
+    || (a.info?.sortKey ?? 0) - (b.info?.sortKey ?? 0));
+}
+
+function statusCornerChip(it, skin, open) {
+  const hit = it.timer ? null : BLK_STATUS.find((b) => b.re.test(it.label));
+  const k = it.tkind || it.kind;
+  // System and Gray Fog draw the icon in the effect's colour on a dark tile, so dark colours are lifted
+  const color = hit ? (skin === "classic" ? hit.c : scLighten(hit.c, 0.35))
+    : (skin === "classic" ? SC_TILE : SC_FALLBACK)[k] || (skin === "classic" ? SC_TILE : SC_FALLBACK).STATUS;
+  let icon;
+  if (hit?.i) icon = hit.i.replace(/#fff/g, "currentColor");
+  else if (it.timer || (!hit && it.info && it.kind !== "STATUS")) icon = sysIcon(SYS_TIMER_ICON[k] || "hourglass");
+  else icon = `<b>${escHtml(hit?.t || it.label.replace(/[^\p{L}\p{N}]/gu, "").slice(0, 2).toUpperCase() || "?")}</b>`;
+  const short = scShortTime(it.info);
+  const tip = it.info ? `${it.label} \u00B7 ${it.info.label}` : it.label;
+  return `<div class="sc-chip" title="${escAttr(tip)}" style="--c:${color}">
+      <span class="sc-tile">${icon}</span>
+      ${open ? `<span class="sc-name">${escHtml(it.label)}</span>${it.info ? `<span class="sc-time">${escHtml(it.info.label)}</span>` : ""}`
+        : short ? `<span class="sc-t">${escHtml(short)}</span>` : ""}
+    </div>`;
+}
+
+const SC_MAX_ICONS = 10;
+function renderStatusCorner(squeeze = false) {
+  const skin = uiSettings.skin || "classic";
+  let el = document.getElementById("rpg-status-corner");
+  const want = uiSettings.statusCorner && !uiSettings.loreOnly && skin !== "sao" && (!isMinimized || uiSettings.statusCornerMin);
+  const items = want ? statusCornerItems() : [];
+  if (!items.length) { if (el) el.remove(); return; }
+  statusCornerEnsureCss();
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "rpg-status-corner";
+    document.body.appendChild(el);
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      uiSettings.statusCornerOpen = !uiSettings.statusCornerOpen;
+      saveUiSettings();
+      renderStatusCorner();
+    });
+  }
+  const kind = isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic";
+  const open = !!uiSettings.statusCornerOpen && !squeeze;
+  el.className = `sc-${kind}${open ? " open" : ""}`;
+  el.style.fontFamily = kind === "classic" ? (uiSettings.fontFamily || "'Courier New', Courier, monospace") : sysFontStack();
+  el.title = open ? "Tap for icons only" : "Tap to show names";
+  const shown = open ? items : items.slice(0, SC_MAX_ICONS);
+  el.innerHTML = shown.map((it) => statusCornerChip(it, kind, open)).join("") +
+    (items.length > shown.length ? `<div class="sc-more">+${items.length - shown.length}</div>` : "");
+  // names on a phone with the panel open: if the list won't fit under the
+  // panel, show the icons there instead of covering the panel
+  if (!placeStatusCorner(open) && open) renderStatusCorner(true);
+}
+
+// Top left, under SillyTavern's top bar. If the open panel covers that spot
+// (a phone, where the panel spans the screen), the corner moves just below the
+// panel; if there's no room there either, it sits over the panel's corner.
+function placeStatusCorner(canSqueeze = false) {
+  const el = document.getElementById("rpg-status-corner");
+  if (!el) return true;
+  el.style.top = "50px"; el.style.zIndex = "9998";
+  const c = document.getElementById("rpg-hud-container");
+  if (!c || isMinimized || c.classList.contains("rpg-fog-orb")) return true;
+  const p = c.getBoundingClientRect(), r = el.getBoundingClientRect();
+  if (!p.width || p.left >= r.right + 4 || p.top >= r.bottom + 4) return true;
+  const vv = window.visualViewport;
+  const limit = (vv ? vv.height + vv.offsetTop : window.innerHeight) - 6;
+  if (p.bottom + 6 + r.height <= limit) { el.style.top = `${Math.round(p.bottom + 6)}px`; return true; }
+  if (canSqueeze) return false;
+  el.style.top = `${Math.round(p.top + 6)}px`; el.style.zIndex = "10000";
+  return true;
+}
+window.addEventListener("resize", () => { try { if (document.getElementById("rpg-status-corner")) renderStatusCorner(); } catch {} });
+
+const STATUS_CORNER_CSS = `
+#rpg-status-corner{position:fixed; left:8px; top:50px; z-index:9998; display:flex; flex-wrap:wrap; gap:4px;
+  max-width:min(calc(100vw - 50px), 340px); cursor:pointer; user-select:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+  font-size:12px; line-height:1.15}
+#rpg-status-corner.open{flex-direction:column; flex-wrap:nowrap; align-items:stretch; gap:3px; max-width:min(calc(100vw - 50px), 300px)}
+#rpg-status-corner .sc-chip{display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px;
+  min-width:26px; padding:3px 3px 2px; box-sizing:border-box}
+#rpg-status-corner.open .sc-chip{flex-direction:row; justify-content:flex-start; gap:6px; padding:3px 7px 3px 3px; max-width:100%}
+#rpg-status-corner .sc-tile{display:grid; place-items:center; width:20px; height:16px; flex:0 0 auto; color:var(--c)}
+#rpg-status-corner .sc-tile svg{width:12px; height:12px; display:block}
+#rpg-status-corner .sc-tile b{font-size:10px; font-weight:700; letter-spacing:.02em}
+#rpg-status-corner .sys-svg{fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round}
+#rpg-status-corner .sc-t{font-size:9px; opacity:.9; white-space:nowrap}
+#rpg-status-corner .sc-name{min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#rpg-status-corner .sc-time{flex:0 0 auto; margin-left:auto; padding-left:6px; font-size:.9em; color:var(--c); white-space:nowrap}
+#rpg-status-corner .sc-more{align-self:center; font-size:11px; padding:0 4px}
+
+/* Classic: black and gold, with SAO-style coloured tiles */
+#rpg-status-corner.sc-classic .sc-chip{background:rgba(0,0,0,.78); border:1px solid #C0A040; color:#E0E0E0; box-shadow:0 0 6px #000}
+#rpg-status-corner.sc-classic .sc-tile{background:var(--c); color:#fff; border-radius:2px}
+#rpg-status-corner.sc-classic .sc-t{color:#C0A040}
+#rpg-status-corner.sc-classic .sc-more{color:#C0A040; text-shadow:0 0 3px #000}
+
+/* System: dark glass with a blue edge, icons glowing in their own colour */
+#rpg-status-corner.sc-system .sc-chip{background:rgba(4,9,18,.9); border:1px solid rgba(143,208,255,.55); color:#dff1ff;
+  box-shadow:0 0 8px rgba(90,180,255,.35), inset 0 0 6px rgba(60,140,230,.18)}
+#rpg-status-corner.sc-system .sc-tile{filter:drop-shadow(0 0 3px var(--c))}
+#rpg-status-corner.sc-system .sc-t{color:#8fd0ff}
+#rpg-status-corner.sc-system .sc-more{color:#8fd0ff; text-shadow:0 0 4px rgba(90,180,255,.8)}
+
+/* Gray Fog: dark pewter with a silver hairline */
+#rpg-status-corner.sc-fog .sc-chip{background:linear-gradient(180deg, #2c2e35, #18181d); border:1px solid rgba(205,208,218,.42); color:#e6e6ec;
+  box-shadow:0 2px 8px rgba(0,0,0,.5), inset 0 0 0 1px rgba(20,20,25,.8)}
+#rpg-status-corner.sc-fog .sc-tile{filter:drop-shadow(0 0 2px rgba(0,0,0,.6))}
+#rpg-status-corner.sc-fog .sc-t{color:#c9ccd6}
+#rpg-status-corner.sc-fog .sc-more{color:#c9ccd6; text-shadow:0 0 3px #000}
+`;
+function statusCornerEnsureCss() {
+  let st = document.getElementById("rpg-status-corner-css");
+  if (st && st.textContent === STATUS_CORNER_CSS) return;
+  if (!st) { st = document.createElement("style"); st.id = "rpg-status-corner-css"; document.head.appendChild(st); }
+  st.textContent = STATUS_CORNER_CSS;
 }
 
 // Classic, System and Gray Fog: keep the whole panel on screen. On a short
@@ -5866,7 +6199,7 @@ function saoDrawGhosts() {
 
   const cr = c.getBoundingClientRect();
   SAO_DRAG_KEYS.forEach((key) => {
-    const el = document.querySelector(`[data-drag="${key}"]`);
+    const el = hudOne(`[data-drag="${key}"]`);
     if (!el) return;
     const b = saoContentRect(el);
     if (!b) return;
@@ -5898,7 +6231,7 @@ function saoEnforceOnScreen() {
   let changed = false;
 
   SAO_DRAG_KEYS.forEach((key) => {
-    const el = document.querySelector(`[data-drag="${key}"]`);
+    const el = hudOne(`[data-drag="${key}"]`);
     if (!el) return;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return;
@@ -5928,13 +6261,13 @@ function saoEnforceOnScreen() {
 function saoPlacePanels() {
   // The column is draggable, so anchor the panels to where it actually is
   // rather than to a fixed inset. On narrow screens they stay left-aligned.
-  const col = document.querySelector(".rpg-sao-col");
+  const col = hudOne(".rpg-sao-col");
   const vw = window.innerWidth || 0;
   if (col && vw > 720) {
     const cr = col.getBoundingClientRect();
     const base = clamp(vw - cr.left + 14, 12, Math.max(12, vw - 360));
-    const menu = document.querySelector(".rpg-sao-menuwrap");
-    const panel = document.querySelector(".rpg-sao-panelwrap");
+    const menu = hudOne(".rpg-sao-menuwrap");
+    const panel = hudOne(".rpg-sao-panelwrap");
     if (menu) menu.style.right = `${Math.round(base)}px`;
     if (panel) {
       const shift = panel.classList.contains("helpshift")
@@ -5943,12 +6276,12 @@ function saoPlacePanels() {
     }
   }
 
-  const lit = document.querySelector(".rpg-sao-orb.on")
+  const lit = hudOne(".rpg-sao-orb.on")
            || document.getElementById("rpg-sao-diag");
-  const gear = document.querySelector('.rpg-sao-orb[data-tab="gear"]') || lit;
+  const gear = hudOne('.rpg-sao-orb[data-tab="gear"]') || lit;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
 
-  document.querySelectorAll(".rpg-sao-panelwrap, .rpg-sao-menuwrap").forEach((wrap) => {
+  hudAll(".rpg-sao-panelwrap, .rpg-sao-menuwrap").forEach((wrap) => {
     const box = wrap.querySelector(".rpg-sao-panel, .rpg-sao-menu");
     const notch = wrap.querySelector(".rpg-sao-notch");
     if (!box) return;
@@ -5984,7 +6317,7 @@ function saoPlacePanels() {
     notch.style.left = `${Math.round(nb.right - w.left)}px`;
   });
 
-  document.querySelectorAll(".rpg-sao-timers").forEach((el) => {
+  hudAll(".rpg-sao-timers").forEach((el) => {
     el.style.top = "0px";
     const r = el.getBoundingClientRect();
     const frac = r.top - Math.round(r.top);
@@ -5993,7 +6326,7 @@ function saoPlacePanels() {
 }
 
 function saoFitName() {
-  const block = document.querySelector(".rpg-sao-block");
+  const block = hudOne(".rpg-sao-block");
   const el = block && block.querySelector(".rpg-sao-name");
   if (block && el) {
     block.classList.remove("over");          // measure in the narrow column
@@ -6003,12 +6336,11 @@ function saoFitName() {
   // Same idea for party, NPC and enemy rows, but only the rows that need it.
   // Stacking every row would double the column's height; leaving them all
   // ellipsised makes two similarly named enemies indistinguishable.
-  document.querySelectorAll(".rpg-sao-row").forEach((row) => {
-    const tag = row.querySelector(".rpg-sao-tag");
-    if (!tag) return;
-    row.classList.remove("stacked");
-    if (tag.scrollWidth > tag.clientWidth + 1) row.classList.add("stacked");
-  });
+  // all the writes, then all the reads, then all the writes: measuring row by
+  // row between changes made the browser lay the bars out again for every row
+  const rows = [...hudAll(".rpg-sao-row")].map((row) => ({ row, tag: row.querySelector(".rpg-sao-tag") })).filter((r) => r.tag);
+  rows.forEach((r) => r.row.classList.remove("stacked"));
+  rows.map((r) => r.tag.scrollWidth > r.tag.clientWidth + 1).forEach((over, i) => { if (over) rows[i].row.classList.add("stacked"); });
 }
 
 // one hue sweep: green at full, yellow at half, red at empty
@@ -6161,9 +6493,12 @@ function saoBarSvg(W, H, pctVal, c1, c2) {
 // ships empty and this fills every .rpg-sao-bar after layout.
 function saoDrawBar(el, p) {
   // the box's exact size: clientWidth/Height round to whole pixels, and at a
-  // Bar size like 70% (5.6px tall) the drawing then didn't match its box
-  const q = el.getBoundingClientRect();
-  const W = Math.round(q.width * 100) / 100, H = Math.round(q.height * 100) / 100;
+  // Bar size like 70% (5.6px tall) the drawing then didn't match its box.
+  // Measured once per redraw (saoPaintBars measures them all first), not on
+  // every animation frame of every bar.
+  let sz = el._rpgSize;
+  if (!sz) { const q = el.getBoundingClientRect(); sz = el._rpgSize = { W: Math.round(q.width * 100) / 100, H: Math.round(q.height * 100) / 100 }; }
+  const { W, H } = sz;
   if (!W || !H) return;
   el.innerHTML = saoBarSvg(W, H, p, el.dataset.c1 || "#b9f56d", el.dataset.c2 || "#63c322");
 }
@@ -6309,7 +6644,7 @@ const ALO_BAR_LEN  = { big: 230, small: 150 };
 const ALO_PLAYER_BAR_H = 20;   // px at 100%; the plate is taller, the bars aren't
 
 function saoPaintAloPlates() {
-  const plates = Array.from(document.querySelectorAll(".rpg-alo-plate"));
+  const plates = Array.from(hudAll(".rpg-alo-plate"));
   if (!plates.length) return;
   const c = document.getElementById("rpg-hud-container");
   const ui = parseFloat(c ? getComputedStyle(c).getPropertyValue("--rpg-sao-ui") : "") || 1;
@@ -6319,12 +6654,16 @@ function saoPaintAloPlates() {
   // Characters carry their name above the bars, so only the player's plate
   // has a name compartment to size.
 
-  plates.forEach((el) => {
+  // measure every plate before changing any, so the page is laid out once
+  const sizes = plates.map((el) => {
     const small = el.classList.contains("small");
-    const H = Math.round(el.getBoundingClientRect().height * 100) / 100;
-    if (!H) return;
     const nameEl0 = el.querySelector(".rpg-alo-name");
-    const nameW = small ? 0 : Math.min(nameEl0 ? nameEl0.scrollWidth : 0, ALO_NAME_CAP.big * ui);
+    return { small, H: Math.round(el.getBoundingClientRect().height * 100) / 100, nameScroll: small || !nameEl0 ? 0 : nameEl0.scrollWidth };
+  });
+  plates.forEach((el, pi) => {
+    const { small, H, nameScroll } = sizes[pi];
+    if (!H) return;
+    const nameW = small ? 0 : Math.min(nameScroll, ALO_NAME_CAP.big * ui);
     const geo = aloPlateGeom(H, nameW, Math.round(ALO_BAR_LEN[small ? "small" : "big"] * ui),
                              small, Math.round(ALO_PLAYER_BAR_H * ui));
 
@@ -6638,7 +6977,9 @@ function saoPaintBars() {
   const animate = uiSettings.saoAnimate !== false
     && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
-  document.querySelectorAll(".rpg-sao-bar").forEach((el) => {
+  const bars = [...hudAll(".rpg-sao-bar")];
+  bars.forEach((el) => { const q = el.getBoundingClientRect(); el._rpgSize = { W: Math.round(q.width * 100) / 100, H: Math.round(q.height * 100) / 100 }; });
+  bars.forEach((el) => {
     const target = clamp(parseFloat(el.dataset.p || "0"), 0, 100);
     const key = el.dataset.key;
 
@@ -6906,9 +7247,9 @@ const LIST_ICONS = {
   dagger:  ico("M8.96 11.64Q13.6 7 20 4Q17 10.4 12.36 15.04z M7.9 11l5.1 5.1 M9.9 14.1 6.4 17.6", '<circle cx="5.1" cy="18.7" r="1.5"/>'),
   spear:   ico("M4 20 14.5 9.5 M14.5 9.5l1.6-5.2 4.6-1.6-1.6 4.6z"),
   axe:     ico("M4 20L12.3 11.7", '<path d="M11.44 10.44L14.62 7.26L16.74 8.38L20.28 10.8Q19.04 14.86 14.98 16.1L13.56 12.56z" fill="currentColor" fill-opacity=".15"/>'),
-  hammer:  ico("M4.5 19.5L11.9 12.1", '<path d="M8.39 8.53L11.21 5.71L17.22 11.72L14.4 14.54z" fill="currentColor" fill-opacity=".15"/>'),
-  bow:     ico("M5 3.5c8.3 0 15.5 7.2 15.5 15.5 M5 3.5 20.5 19 M3.5 9.5 9 4"),
-  gun:     ico("M3 8.5h16l1 2.5h-8.5l-1.3 2.5H7.6L6.6 19H3.5z M12 11v2"),
+  hammer:  icoRaw('<g transform="rotate(45 12 12)"><path d="M12 8.9V19.4"/><path d="M7.75 4.6h8.5v4.3h-8.5z" fill="currentColor" fill-opacity=".15"/></g>'),
+  bow:     icoRaw('<g transform="rotate(-45 12 12)"><path d="M7.4 2c.9-.2 1.4.3 1.6.9 3.6 2 6.2 5 6.2 9.1s-2.6 7.1-6.2 9.1c-.2.6-.7 1.1-1.6.9"/><path d="M8.1 2.6v18.8" stroke-width="1"/><path d="M4.2 12h15" stroke-width="1.3"/><path d="M17.3 10.3 20.2 12l-2.9 1.7z" fill="currentColor" stroke-width="1.1"/><path d="M6.4 12 4.6 10.2M6.4 12l-1.8 1.8" stroke-width="1.1"/></g>'),
+  gun:     icoRaw('<path d="M3.4 5.5h17c.3 0 .6.3.6.6v3.1c0 .3-.3.6-.6.6H9.3L7.9 18.3a.9.9 0 0 1-.9.7H4.4a.8.8 0 0 1-.8-1L5.4 9.8H3.4a.6.6 0 0 1-.6-.6V6.1c0-.3.3-.6.6-.6z"/><path d="M9 11.7c.3 1.5 1.2 2.3 2.6 2.3.8 0 1.4-.6 1.4-1.4V9.8" stroke-width="1.2"/><path d="M10.9 9.9c.1.8.4 1.4.9 1.8" stroke-width="1"/><path d="M4.8 6.4v2.5M6.2 6.4v2.5" stroke-width=".9"/>'),
   staff:   ico("M4.5 19.5L14.2 9.8", '<path d="M17 3.2l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9z" fill="currentColor" fill-opacity=".3"/>'),
   shield:  ico("M12 3l7 2.8v5.4c0 4.4-2.9 7.8-7 9.8-4.1-2-7-5.4-7-9.8V5.8z"),
   armor:   ico("M8 3.5h8l4 3.7-3 3V20.5H7V10.2l-3-3z M10 3.5c0 1.4.9 2.4 2 2.4s2-1 2-2.4"),
@@ -7318,6 +7659,19 @@ function bindNotes(root) {
 }
 
 const NOTES_CSS = `
+/* word changes in alerts and the Log */
+.rpg-wdt-del{text-decoration:line-through; color:#ffd6cf; background:rgba(0,0,0,.18); padding:0 2px; border-radius:2px}
+.rpg-wdt-ins{color:#e4ffd9; background:rgba(255,255,255,.14); padding:0 2px; border-radius:2px}
+/* the Log tab, as classes: a long log was a lot of repeated inline style */
+.rpg-cl-turn{padding:4px 0 5px; border-bottom:1px solid #333}
+.rpg-c-turnhead{display:flex; justify-content:space-between; gap:8px; cursor:pointer; margin-bottom:2px}
+.rpg-cl-when{color:#999; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0}
+.rpg-cl-row{display:flex; align-items:flex-start; gap:5px; padding:1px 0}
+.rpg-cl-txt{flex:1; min-width:0; overflow-wrap:anywhere}
+.rpg-cl-dot{font-weight:bold; margin-right:4px; color:#888}
+.rpg-cl-dot.good{color:#66bb6a} .rpg-cl-dot.bad{color:#ef5350}
+.rpg-cl-sub{color:#aaa}
+.rpg-cl-none{opacity:.5; font-style:italic}
 /* the tab row centres itself when it doesn't need to scroll (auto margins drop to 0 once it overflows) */
 #rpg-tab-strip > :first-child{margin-left:auto}
 #rpg-tab-strip > :last-child{margin-right:auto}
@@ -7343,6 +7697,930 @@ textarea.rpg-note-in{min-height:130px; resize:vertical; line-height:1.4}
 .rpg-notes-empty,.rpg-notes-meta{opacity:.7; font-size:.9em; margin:2px 0}
 `;
 (() => { try { const st = document.createElement("style"); st.id = "rpg-notes-css"; st.textContent = NOTES_CSS; document.head.appendChild(st); } catch {} })();
+
+// =====================================================================
+// LORE
+// Which lorebook entries went into each reply, and why: matched in the chat,
+// always on, sticky, or set off by another entry's text (recursion), shown as
+// a chain. SillyTavern reports each scan step (WORLDINFO_SCAN_DONE) and the
+// final list (WORLD_INFO_ACTIVATED); the HUD records them per reply and works
+// out which keyword matched where. Kept on this device only, never sent.
+// =====================================================================
+const LORE_KEY = "rpgHud:lore:v1";
+const LORE_CHATS = 8;              // chats whose latest reply is kept
+const LORE_PREVIEW = 220;          // characters of each entry's text kept for the preview
+const LORE_SEARCH_AT = 10;
+let loreSel = null;                // id of the record on show; null = the newest
+let loreView = "chain";            // "chain" | "books"
+let loreQuery = "";
+let loreFull = false;              // the Lore view opened full screen
+let loreGen = null;                // the generation in progress: { type, t, recId }
+let loreScan = null;               // scan steps of the scan in progress
+let loreWi = null;                 // SillyTavern's world-info module, for its scan settings
+try { import("../../../world-info.js").then((m) => { loreWi = m; }).catch(() => {}); } catch {}
+
+const loreId = (e) => `${e?.world}.${e?.uid}`;
+const loreTitle = (e) => String(e?.comment || "").trim() || (Array.isArray(e?.key) && e.key[0]) || `Entry ${e?.uid ?? "?"}`;
+
+// Only the latest reply is kept (and, apart from it, the latest background
+// generation, so a summariser running after a reply doesn't replace it).
+// Older replies' lore isn't saved. Held in memory; the latest per chat is
+// also written to this device so a refresh doesn't empty the tab.
+let loreMem = null;                // { order: [chatKey], chats: { chatKey: [records] } }
+const loreIsBg = (r) => r?.type === "quiet" || r?.type === "impersonate";
+function loreTrim(list) {
+  const main = list.find((r) => !loreIsBg(r)), bg = list.find(loreIsBg);
+  return [main, bg].filter(Boolean).sort((x, y) => y.t - x.t);
+}
+function loreLoad() {
+  if (loreMem) return loreMem;
+  let v = null;
+  try { v = JSON.parse(localStorage.getItem(LORE_KEY) || "null"); } catch {}
+  loreMem = v && v.chats ? v : { order: [], chats: {} };
+  // earlier builds kept 20 replies per chat: cut those back to the latest
+  let trimmed = false;
+  Object.keys(loreMem.chats).forEach((k) => { const t = loreTrim(loreMem.chats[k] || []); if (t.length !== (loreMem.chats[k] || []).length) trimmed = true; loreMem.chats[k] = t; });
+  if (trimmed) lorePersist();
+  return loreMem;
+}
+// the record on show: the one picked with the arrows, else the latest reply
+// (a background generation is only shown when picked, or when it's all there is)
+function loreAt(recs) {
+  const i = loreSel ? recs.findIndex((r) => r.id === loreSel) : -1;
+  if (i >= 0) return i;
+  const main = recs.findIndex((r) => !loreIsBg(r));
+  return main >= 0 ? main : 0;
+}
+function loreChatKey() { try { return currentChatKey(SillyTavern.getContext()); } catch { return "@none"; } }
+function loreRecords() { const all = loreLoad(); return all.chats[loreChatKey()] || []; }
+function lorePersist() {
+  const all = loreMem;
+  for (let tries = 0; tries < 6; tries++) {
+    try { localStorage.setItem(LORE_KEY, JSON.stringify(all)); return; } catch {
+      const victim = all.order.length > 1 ? all.order.pop() : null;   // storage full: drop the oldest chat
+      if (victim) delete all.chats[victim]; else return;
+    }
+  }
+}
+function loreSaveRecord(rec) {
+  const all = loreLoad();
+  const k = loreChatKey();
+  const list = (all.chats[k] || []).filter((r) => r.id !== rec.id);
+  all.chats[k] = loreTrim([rec, ...list.filter((r) => loreIsBg(r) !== loreIsBg(rec))]);
+  all.order = [k, ...all.order.filter((x) => x !== k)];
+  all.order.splice(LORE_CHATS).forEach((old) => delete all.chats[old]);
+  Object.keys(all.chats).forEach((x) => { if (!all.order.includes(x)) delete all.chats[x]; });
+  lorePersist();
+}
+
+// ---- matching, the same way SillyTavern does it ----
+function loreRegex(s) {
+  const m = String(s).match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
+  if (!m || /(^|[^\\])\//.test(m[1])) return null;
+  try { return new RegExp(m[1].replace("\\/", "/"), m[2]); } catch { return null; }
+}
+function loreSub(s) { try { return String(SillyTavern.getContext().substituteParams?.(s) ?? s).trim(); } catch { return String(s ?? "").trim(); } }
+// Keys are compiled once per entry and texts lowercased once per scan, since
+// one scan can test hundreds of entries against hundreds of others' text.
+let loreLowMemo = new Map();
+const loreLow = (t) => { let v = loreLowMemo.get(t); if (v === undefined) { v = t.toLowerCase(); loreLowMemo.set(t, v); } return v; };
+const loreCompiled = new WeakMap();
+function loreCompileKey(key, e) {
+  const re = loreRegex(key);
+  if (re) return (raw) => { re.lastIndex = 0; return re.test(raw); };
+  const cs = e?.caseSensitive ?? loreWi?.world_info_case_sensitive ?? false;
+  const ww = e?.matchWholeWords ?? loreWi?.world_info_match_whole_words ?? false;
+  const K = cs ? key : key.toLowerCase();
+  const pick = (raw) => (cs ? raw : loreLow(raw));
+  if (!ww || K.split(/\s+/).length > 1) return (raw) => pick(raw).includes(K);
+  const wre = new RegExp(`(?:^|\\W)(${K.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?:$|\\W)`);
+  return (raw) => { const h = pick(raw); return h.includes(K) && wre.test(h); };   // cheap check first
+}
+function loreCompile(e) {
+  let c = loreCompiled.get(e);
+  if (c) return c;
+  const keys = (Array.isArray(e?.key) ? e.key : []).map(loreSub).filter(Boolean);
+  const sec = Array.isArray(e?.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : [];
+  c = { prim: keys.map((k) => ({ k, test: loreCompileKey(k, e) })), sec: sec.map((k) => loreCompileKey(k, e)) };
+  loreCompiled.set(e, c);
+  return c;
+}
+// the first primary key of e found in text, if its secondary keys allow it
+// secText: where the secondary keywords are looked for. SillyTavern checks them
+// against everything it's scanning at that step (the chat, Author's Note and
+// the like, and in recursion every earlier entry's text), not only the text
+// the primary keyword was in.
+function loreKeyIn(e, text, secText = text) {
+  if (!text) return null;
+  const c = loreCompile(e);
+  const hit = c.prim.find((p) => p.test(text))?.k;
+  if (!hit) return null;
+  if (!e.selective || !c.sec.length) return hit;
+  const m = c.sec.map((t) => t(secText || ""));
+  const logic = e.selectiveLogic ?? 0;   // 0 AND ANY, 1 NOT ALL, 2 NOT ANY, 3 AND ALL
+  const ok = logic === 0 ? m.some(Boolean) : logic === 1 ? !m.every(Boolean) : logic === 2 ? !m.some(Boolean) : m.every(Boolean);
+  return ok ? hit : null;
+}
+
+// the chat as SillyTavern scans it: newest first, "Name: text", up to depth messages
+let loreChatMemo = null;
+function loreChatText(depth) {
+  if (loreChatMemo?.has(depth)) return loreChatMemo.get(depth);
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const names = loreWi?.world_info_include_names ?? true;
+  const chat = ctx?.chat || [];
+  const out = [];
+  for (let i = chat.length - 1; i >= 0 && out.length < Math.max(0, depth); i--) {     // newest first, no copying the whole chat
+    const m = chat[i];
+    if (m && !m.is_system) out.push((names && m.name ? `${m.name}: ` : "") + String(m.mes ?? ""));
+  }
+  const text = out.join("\n");
+  loreChatMemo?.set(depth, text);
+  return text;
+}
+// what SillyTavern scans for an entry before any recursion: the chat up to its
+// depth, plus Author's Note / extension prompts and any card fields it scans
+function loreBase(e, gDepth) {
+  return [loreChatText(Number(e.scanDepth ?? gDepth)), ...loreOtherText(e).map((p) => p.t)].join("\n");
+}
+function loreOtherText(e) {
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const ch = ctx?.characters?.[ctx?.characterId] || {};
+  const parts = [];
+  const add = (on, label, t) => { if (on && t) parts.push({ label, t: String(t) }); };
+  add(e.matchPersonaDescription, "your persona", ctx?.powerUserSettings?.persona_description);
+  add(e.matchCharacterDescription, "the character's description", ch.description);
+  add(e.matchCharacterPersonality, "the character's personality", ch.personality);
+  add(e.matchScenario, "the scenario", ch.scenario);
+  add(e.matchCreatorNotes, "the creator's notes", ch.data?.creator_notes);
+  add(e.matchCharacterDepthPrompt, "the character's note", ch.data?.extensions?.depth_prompt?.prompt);
+  Object.values(ctx?.extensionPrompts || {}).forEach((p) => add(p?.scan, "Author's Note or an extension prompt", p?.value));
+  return parts;
+}
+
+// Work out why each activated entry got in. steps: [{ loop, ids:[...] }] from
+// SillyTavern, when it reported them; without them, chat matches come first
+// and recursion is followed outwards level by level.
+function loreAnalyse(entries, scan, stickyLeft = new Map()) {
+  loreChatMemo = new Map(); loreLowMemo = new Map();
+  try { return loreAnalyseRun(entries, scan, stickyLeft); } finally { loreChatMemo = null; loreLowMemo = new Map(); }
+}
+function loreAnalyseRun(entries, scan, stickyLeft) {
+  const byId = new Map(entries.map((e) => [loreId(e), e]));
+  const loopOf = new Map();
+  (scan?.steps || []).forEach((s) => s.ids.forEach((id) => { if (!loopOf.has(id)) loopOf.set(id, s.loop); }));
+  const gDepth = Number(loreWi?.world_info_depth ?? 2);
+  const out = new Map();
+  const sticky = scan?.sticky || new Set();
+  const pending = [];
+  entries.forEach((e) => {
+    const id = loreId(e);
+    const r = { id, w: e.world, uid: e.uid, title: loreTitle(e), loop: loopOf.get(id) ?? null,
+      keys: (e.key || []).slice(0, 8), sec: (e.keysecondary || []).slice(0, 6),
+      text: String(e.content ?? "").slice(0, LORE_PREVIEW), len: String(e.content ?? "").length,
+      norec: !!e.preventRecursion, how: "", key: "", from: [],
+      stk: stickyLeft.has(id) ? stickyLeft.get(id) : null, stkN: Number(e.sticky) || 0 };
+    out.set(id, r);
+    if (e.constant) { r.how = "const"; return; }
+    if (sticky.has(id) || stickyLeft.old?.has(id)) { r.how = "sticky"; return; }
+    if ((e.decorators || []).includes("@@activate")) { r.how = "forced"; return; }
+    // on the first step (or, with no steps reported, unless it waits for recursion) look in the chat
+    if (r.loop === null ? !e.delayUntilRecursion : r.loop === 1) {
+      const k = loreKeyIn(e, loreChatText(Number(e.scanDepth ?? gDepth)), loreBase(e, gDepth));
+      if (k) { r.how = "chat"; r.key = k; r.loop = 1; return; }
+    }
+    pending.push(e);
+  });
+  // recursion: the entry's key turns up in the text of an entry that got in on an earlier step
+  const text = new Map(entries.map((s) => [loreId(s), String(s.content ?? "")]));
+  const canSource = (s) => !s.preventRecursion && out.get(loreId(s)).how;
+  // everything SillyTavern scans in a recursion step: the entry's base text plus the earlier entries' text
+  const recBuf = (e, cands) => [loreBase(e, gDepth), ...cands.filter((s) => loreId(s) !== loreId(e)).map((s) => text.get(loreId(s)))].join("\n");
+  const resolve = (e, cands) => {
+    const r = out.get(loreId(e));
+    const from = [];
+    let key = "";
+    const sec = recBuf(e, cands);
+    cands.forEach((s) => {
+      const sid = loreId(s);
+      if (sid === r.id) return;
+      const k = loreKeyIn(e, text.get(sid), sec);
+      if (k) { from.push(sid); key = key || k; }
+    });
+    if (!from.length) return false;
+    // nearest step first: the entry that most likely set it off
+    from.sort((x, y) => (out.get(y).loop ?? 1) - (out.get(x).loop ?? 1));
+    r.how = "rec"; r.key = key; r.from = from;
+    if (r.loop === null) r.loop = Math.max(...from.map((f) => out.get(f).loop ?? 1)) + 1;
+    // where its secondary keyword was, when it has them (often a different entry, or the chat)
+    const c = loreCompile(e);
+    if (e.selective && c.sec.length && (e.selectiveLogic ?? 0) % 3 === 0) {
+      const secKeys = (e.keysecondary || []).map(loreSub).filter(Boolean);
+      const base = loreBase(e, gDepth);
+      outer: for (let i = 0; i < c.sec.length; i++) {
+        if (c.sec[i](base)) { r.secAt = `"${secKeys[i]}" in the chat`; break; }
+        for (const s of cands) { if (loreId(s) !== r.id && c.sec[i](text.get(loreId(s)))) { r.secAt = `"${secKeys[i]}" in ${loreTitle(s)}`; break outer; } }
+      }
+    }
+    return true;
+  };
+  // With SillyTavern's steps, each entry only needs a look at the steps before its own.
+  for (let i = pending.length - 1; i >= 0; i--) {
+    const e = pending[i], r = out.get(loreId(e));
+    if (r.loop === null || e.excludeRecursion) continue;
+    if (resolve(e, entries.filter((s) => !s.preventRecursion && out.get(loreId(s)).loop !== null && out.get(loreId(s)).loop < r.loop))) pending.splice(i, 1);
+  }
+  // Without them, follow the chain outwards: each round, only the entries placed
+  // in the last round can set off new ones, so every pair is tested once.
+  let frontier = entries.filter(canSource);
+  for (let guard = 0; guard < 400 && frontier.length; guard++) {
+    const placed = [];
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const e = pending[i];
+      if (out.get(loreId(e)).loop !== null || e.excludeRecursion) continue;
+      const sec = recBuf(e, entries.filter(canSource));
+      if (!frontier.some((s) => loreId(s) !== loreId(e) && loreKeyIn(e, text.get(loreId(s)), sec))) continue;
+      resolve(e, entries.filter(canSource));            // every entry already in that mentions it
+      pending.splice(i, 1);
+      if (!e.preventRecursion) placed.push(e);
+    }
+    frontier = placed;
+  }
+  pending.forEach((e) => {
+    const r = out.get(loreId(e));
+    const depth = Number(e.scanDepth ?? gDepth);
+    const all = recBuf(e, entries.filter(canSource));
+    const k = loreKeyIn(e, loreChatText(depth), all);
+    if (k) { r.how = "chat"; r.key = k; return; }                    // delayed until recursion, but the key was in the chat
+    const o = loreOtherText(e).find((p) => loreKeyIn(e, p.t, all));
+    if (o) { r.how = "card"; r.key = loreKeyIn(e, o.t, all); r.where = o.label; return; }
+    r.how = e.vectorized ? "vector" : "ext";
+    try { r.diag = loreDiagnose(e, r, entries, gDepth); } catch (err) { r.diag = { notes: [`Couldn't check: ${err?.message || err}`] }; }
+  });
+  return [...out.values()];
+}
+
+// Everything the HUD checked for an entry it couldn't explain, recorded at the
+// time (the chat moves on), for the "Why Other?" view and the report.
+const LORE_LOGIC = ["AND ANY", "NOT ALL", "NOT ANY", "AND ALL"];
+function loreDiagnose(e, r, entries, gDepth) {
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const depth = Number(e.scanDepth ?? gDepth);
+  const chatText = loreChatText(depth);
+  const c = loreCompile(e);
+  const others = entries.filter((s) => loreId(s) !== r.id);
+  const chat = ctx?.chat || [];
+  // the newest message further back than the scan depth that has the key
+  const olderHit = (test) => {
+    let seen = 0;
+    for (let i = chat.length - 1; i >= 0 && seen < depth + 400; i--) {
+      const m = chat[i];
+      if (!m || m.is_system) continue;
+      if (++seen <= depth) continue;
+      if (test(String(m.mes ?? "")) || (m.name && test(`${m.name}: ${m.mes ?? ""}`))) return i;
+    }
+    return null;
+  };
+  const card = loreOtherText({ matchPersonaDescription: true, matchCharacterDescription: true, matchCharacterPersonality: true,
+    matchScenario: true, matchCreatorNotes: true, matchCharacterDepthPrompt: true });
+  const keys = c.prim.map(({ k, test }) => ({
+    k, re: !!loreRegex(k),
+    chat: test(chatText),
+    older: olderHit(test),
+    entries: others.filter((s) => test(String(s.content ?? ""))).map((s) => ({ t: loreTitle(s), norec: !!s.preventRecursion })).slice(0, 6),
+    card: card.filter((p) => test(p.t)).map((p) => p.label),
+    // found only when case and word edges are ignored: a near miss that
+    // whole-word or case-sensitive matching would rule out
+    loose: loreRegex(k) ? [] : (() => {
+      const kl = k.toLowerCase(), hit = (t) => !test(t) && String(t).toLowerCase().includes(kl);
+      return [hit(chatText) ? "the scanned chat" : null, ...others.filter((s) => hit(String(s.content ?? ""))).map((s) => loreTitle(s))].filter(Boolean).slice(0, 4);
+    })(),
+  }));
+  const before = others.filter((s) => !s.preventRecursion);
+  const sec = (Array.isArray(e.keysecondary) ? e.keysecondary.map(loreSub).filter(Boolean) : []).map((k, i) => {
+    const t = c.sec[i];
+    return { k, chat: !!t?.(chatText), entries: t ? before.filter((s) => t(String(s.content ?? ""))).map((s) => loreTitle(s)).slice(0, 4) : [] };
+  });
+  const cs = e.caseSensitive ?? loreWi?.world_info_case_sensitive ?? false;
+  const ww = e.matchWholeWords ?? loreWi?.world_info_match_whole_words ?? false;
+  const flags = [];
+  const f = (on, t) => { if (on) flags.push(t); };
+  f(e.constant, "always on");
+  f(e.vectorized, "vectorized (vector search)");
+  f(e.sticky, `sticky ${e.sticky}`); f(e.cooldown, `cooldown ${e.cooldown}`); f(e.delay, `delay ${e.delay}`);
+  f(e.delayUntilRecursion, `delay until recursion${e.delayUntilRecursion === true ? "" : ` (level ${e.delayUntilRecursion})`}`);
+  f(e.excludeRecursion, "can't be set off by other entries");
+  f(e.preventRecursion, "its text doesn't set off others");
+  f(e.useProbability && e.probability !== 100, `probability ${e.probability}%`);
+  f(e.group, `inclusion group "${e.group}"`);
+  f((e.decorators || []).length, `decorators ${(e.decorators || []).join(" ")}`);
+  f(Array.isArray(e.triggers) && e.triggers.length, `only for ${(e.triggers || []).join(", ")}`);
+  f(e.characterFilter?.names?.length || e.characterFilter?.tags?.length, `character filter (${e.characterFilter?.isExclude ? "exclude" : "include"})`);
+  f(e.scanDepth != null, `own scan depth ${e.scanDepth}`);
+  f(e.caseSensitive != null, `case-sensitive ${e.caseSensitive ? "on" : "off"}`);
+  f(e.matchWholeWords != null, `whole words ${e.matchWholeWords ? "on" : "off"}`);
+  ["matchPersonaDescription", "matchCharacterDescription", "matchCharacterPersonality", "matchScenario", "matchCreatorNotes", "matchCharacterDepthPrompt"]
+    .forEach((m) => f(e[m], m.replace(/^match/, "scans ").replace(/([A-Z])/g, " $1").toLowerCase()));
+  // the likeliest explanations, most specific first
+  const notes = [];
+  if (!c.prim.length) notes.push("It has no keywords, so only being always on, vector search, sticky, a decorator or another extension can turn it on.");
+  const inChat = keys.find((x) => x.chat);
+  if (inChat && sec.length) notes.push(`"${inChat.k}" is in the chat, but its secondary keywords (${LORE_LOGIC[e.selectiveLogic ?? 0] || "AND ANY"}) didn't pass as the HUD reads them. Check them, or a macro in them.`);
+  else if (inChat) notes.push(`"${inChat.k}" is in the chat, yet SillyTavern reported it on step ${r.loop ?? "?"}: it may have been held back (delay until recursion, or a step limit).`);
+  const old = keys.find((x) => x.older !== null);
+  if (old) notes.push(`"${old.k}" is in message #${old.older}, further back than the scan depth (${depth}). Min Activations, if it's set, lets SillyTavern look further back until enough entries are on.`);
+  const viaEntry = keys.find((x) => x.entries.length);
+  if (viaEntry) {
+    const src = viaEntry.entries[0];
+    notes.push(e.excludeRecursion ? `"${viaEntry.k}" is in ${src.t}'s text, but this entry can't be set off by other entries.`
+      : src.norec ? `"${viaEntry.k}" is in ${src.t}'s text, but that entry's text doesn't set off others.`
+      : `"${viaEntry.k}" is in ${src.t}'s text, but not on a step before this one.`);
+  }
+  const near = keys.find((x) => x.loose?.length);
+  if (near) notes.push(`"${near.k}" only turns up in ${near.loose[0]} as part of a longer word or in different capitals, which ${ww ? "whole-word" : ""}${ww && cs ? " and " : ""}${cs ? "case-sensitive" : ""}${!ww && !cs ? "the" : ""} matching rules out.`);
+  const viaCard = keys.find((x) => x.card.length);
+  if (viaCard) notes.push(`"${viaCard.k}" is in ${viaCard.card[0]}, but this entry isn't set to scan it.`);
+  if (e.vectorized) notes.push("It's marked for vector search, which picks entries by meaning rather than keywords.");
+  if (!notes.length) notes.push("None of its keywords is in the scanned messages, the character card, Author's Note or the other entries' text. Most likely an extension or vector search turned it on, or it stayed on from a message the HUD didn't see (sticky).");
+  return {
+    depth, chars: chatText.length, msgs: Math.min(depth, chat.filter((m) => m && !m.is_system).length),
+    cs, ww, logic: sec.length ? (LORE_LOGIC[e.selectiveLogic ?? 0] || "AND ANY") : "", keys, sec, flags, notes,
+  };
+}
+
+// ---- report (copyable text) ----
+function loreDiagLines(d, pad = "   ") {
+  if (!d) return [];
+  const L = [];
+  (d.notes || []).forEach((n) => L.push(`${pad}why: ${n}`));
+  (d.keys || []).forEach((k) => {
+    const where = [k.chat ? "in the scanned chat" : null, k.older !== null && k.older !== undefined ? `in message #${k.older} (beyond depth)` : null,
+      k.entries?.length ? `in ${k.entries.map((x) => x.t).join(", ")}` : null, k.card?.length ? `in ${k.card.join(", ")}` : null].filter(Boolean);
+    L.push(`${pad}key ${k.re ? "(regex) " : ""}"${k.k}": ${where.length ? where.join("; ") : "not found anywhere the HUD looked"}${k.loose?.length ? ` · near miss (inside a longer word / other capitals) in ${k.loose.join(", ")}` : ""}`);
+  });
+  if (d.sec?.length) L.push(`${pad}secondary (${d.logic}): ${d.sec.map((x) => `"${x.k}" ${[x.chat ? "in chat" : null, x.entries?.length ? `in ${x.entries.join(", ")}` : null].filter(Boolean).join("; ") || "not found"}`).join(", ")}`);
+  L.push(`${pad}scanned: ${d.msgs} message${d.msgs === 1 ? "" : "s"} (depth ${d.depth}), ${d.chars} characters · case-sensitive ${d.cs ? "on" : "off"} · whole words ${d.ww ? "on" : "off"}`);
+  if (d.flags?.length) L.push(`${pad}settings: ${d.flags.join(" · ")}`);
+  return L;
+}
+function loreReportText(rec, onlyId = null) {
+  const wi = loreWi || {};
+  const opt = (k) => (wi[k] === undefined ? "?" : typeof wi[k] === "boolean" ? (wi[k] ? "on" : "off") : wi[k]);
+  const L = [];
+  L.push(`RPG HUD lore report · build ${HUD_BUILD} · ${new Date().toLocaleString()}`);
+  L.push(`${loreRecLabel(rec)} · ${rec.entries.length} entr${rec.entries.length === 1 ? "y" : "ies"} · steps from SillyTavern: ${rec.steps === null || rec.steps === undefined ? "not reported" : rec.steps}`);
+  L.push(`World Info: depth ${opt("world_info_depth")} · recursive ${opt("world_info_recursive")} · max steps ${opt("world_info_max_recursion_steps")} · min activations ${opt("world_info_min_activations")} · case-sensitive ${opt("world_info_case_sensitive")} · whole words ${opt("world_info_match_whole_words")} · include names ${opt("world_info_include_names")} · budget ${opt("world_info_budget")}%`);
+  L.push("");
+  const byId = new Map(rec.entries.map((r) => [r.id, r]));
+  rec.entries.filter((r) => !onlyId || r.id === onlyId).forEach((r) => {
+    const how = (LORE_HOW[r.how] || LORE_HOW.ext).tag;
+    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${r.secAt ? ` · secondary ${r.secAt}` : ""}` : r.how === "chat" ? `"${r.key}" in the chat`
+      : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
+    L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
+    if (r.diag) {
+      L.push(...loreDiagLines(r.diag));
+      if (r.loop > 1) {
+        const before = rec.entries.filter((x) => x.loop && x.loop < r.loop && !x.norec).length;
+        L.push(`   earlier steps: ${before} entr${before === 1 ? "y" : "ies"} whose text could set it off`);
+      }
+    }
+    else if ((r.how === "ext" || r.how === "vector") && !r.diag) L.push("   (recorded by an older build: no details kept)");
+  });
+  if (!onlyId && rec.skipped?.length) {
+    L.push("", "Matched but left out:");
+    rec.skipped.forEach((x) => L.push(`  ${x.title} (${x.w} #${x.uid}) · ${x.why === "budget" ? "over the token budget" : "lost its probability roll"}`));
+  }
+  return L.join("\n");
+}
+function openLoreReport(onlyId = null) {
+  const recs = loreRecords();
+  const at = loreAt(recs);
+  const rec = recs[at];
+  if (!rec) { if (window.toastr) hudToast.info("No lorebook activity recorded in this chat yet."); return; }
+  const text = loreReportText(rec, onlyId);
+  document.getElementById("rpg-transfer")?.remove();
+  const wrap = document.createElement("div");
+  wrap.id = "rpg-transfer";        // the settings-transfer sheet's look
+  wrap.innerHTML = `<div class="rpg-tr-sheet" role="dialog" aria-label="Lore report">
+      <div class="rpg-tr-head"><b>${onlyId ? "Why Other?" : "Lore report"}</b><button class="rpg-tr-x" title="Close">&#10005;</button></div>
+      <p class="rpg-tr-hint">${onlyId ? "What the HUD checked for this entry when the reply was sent. " : "Every entry in this reply and why it got in, with what the HUD checked for the ones marked Other. "}Copy it to share it.</p>
+      <textarea id="rpg-lr-text" readonly style="min-height:240px; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:12px; white-space:pre-wrap"></textarea>
+      <div class="rpg-tr-btns"><button id="rpg-lr-copy" class="primary">Copy</button></div>
+      <p class="rpg-tr-msg" id="rpg-lr-msg"></p>
+    </div>`;
+  document.body.appendChild(wrap);
+  const ta = wrap.querySelector("#rpg-lr-text");
+  ta.value = text;
+  const close = () => wrap.remove();
+  wrap.querySelector(".rpg-tr-x").onclick = close;
+  wrap.onclick = (ev) => { if (ev.target === wrap) close(); };
+  ["click", "pointerdown", "touchstart"].forEach((ev) => wrap.addEventListener(ev, (x) => x.stopPropagation()));
+  wrap.addEventListener("keydown", (ev) => { ev.stopPropagation(); if (ev.key === "Escape") close(); });
+  wrap.querySelector("#rpg-lr-copy").onclick = async () => {
+    const m = wrap.querySelector("#rpg-lr-msg");
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+    if (!ok) { try { ta.focus(); ta.select(); ta.setSelectionRange(0, text.length); ok = document.execCommand("copy"); } catch {} }
+    m.textContent = ok ? "Copied." : "Couldn't copy automatically: the text is selected, so copy it by hand.";
+    if (!ok) { ta.focus(); ta.select(); }
+  };
+}
+
+// ---- SillyTavern events ----
+function loreOn(name, fn) { const evt = event_types?.[name]; if (evt) eventSource.on(evt, (...a) => { try { fn(...a); } catch (err) { console.warn("RPG HUD: lore", name, err); } }); }
+
+loreOn("GENERATION_STARTED", (type, opts, dryRun) => {
+  if (dryRun) return;
+  loreGen = { type: String(type || "normal"), t: Date.now() };
+  loreScan = null;
+});
+loreOn("WORLDINFO_SCAN_DONE", (args) => {
+  const loop = Number(args?.state?.loopCount) || 1;
+  if (loop === 1 || !loreScan) loreScan = { steps: [], cand: new Map(), sticky: new Set() };
+  const te = args?.timedEffects;
+  const okSet = new Set((args?.new?.successful || []).map(loreId));
+  (args?.new?.all || []).forEach((e) => {
+    const id = loreId(e);
+    if (!loreScan.cand.has(id)) loreScan.cand.set(id, { e, loop, ok: okSet.has(id) });
+    try { if (te?.isEffectActive?.("sticky", e)) loreScan.sticky.add(id); } catch {}
+  });
+  const done = new Set(loreScan.steps.flatMap((s) => s.ids));
+  const now = [...(args?.activated?.entries?.keys?.() || [])].filter((id) => !done.has(id));
+  loreScan.steps.push({ loop, ids: now });
+});
+// How many more messages each sticky entry stays on. SillyTavern keeps
+// { start, end } per entry in the chat's metadata, counted in scanned
+// messages (a swipe leaves out the message being swiped).
+function loreStickyLeft(list, type) {
+  const out = new Map();
+  out.old = new Set();
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const st = ctx?.chatMetadata?.timedWorldInfo?.sticky;
+  if (!st || typeof st !== "object") return out;
+  const len = (ctx?.chat || []).filter((m) => m && !m.is_system).length - (type === "swipe" ? 1 : 0);
+  list.forEach((e) => {
+    const eff = st[loreId(e)];
+    if (eff && Number.isFinite(Number(eff.end))) {
+      out.set(loreId(e), Math.max(0, Number(eff.end) - len));
+      if (Number(eff.start) < len) out.old.add(loreId(e));    // set on an earlier message: it's on because it's sticky
+    }
+  });
+  return out;
+}
+loreOn("WORLD_INFO_ACTIVATED", (entries) => {
+  if (!loreGen) return;                     // not a real generation (a dry run, a token count)
+  const list = Array.isArray(entries) ? entries.slice() : [];
+  const scan = loreScan;
+  const gen = loreGen;
+  const id = `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+  const sticky = loreStickyLeft(list, gen.type);
+  gen.recId = id;
+  loreScan = null;
+  // SillyTavern waits for this event before it sends the prompt, so the
+  // working-out happens just after, not in the way of the request.
+  loreBuilding.add(id);
+  setTimeout(() => { try { loreBuildRecord(id, gen, list, scan, sticky); } finally { loreBuilding.delete(id); } }, 0);
+});
+const loreBuilding = new Set();
+function loreBuildRecord(id, gen, list, scan, sticky) {
+  const rec = {
+    id, t: Date.now(), type: gen.type, mes: null, swipe: null, live: true,
+    steps: scan ? scan.steps.filter((s) => s.ids.length).length : null,
+    entries: loreAnalyse(list, scan, sticky),
+    skipped: [],
+  };
+  if (scan) {
+    const got = new Set(list.map(loreId));
+    scan.cand.forEach((c, id) => {
+      if (got.has(id)) return;
+      rec.skipped.push({ id, w: c.e.world, uid: c.e.uid, title: loreTitle(c.e), why: c.ok ? "budget" : "chance" });
+    });
+  }
+  // shown straight away, while the reply is still being written
+  loreSaveRecord(rec);
+  loreSel = null;
+  loreRefresh();
+}
+function loreRefresh() { if (activeTab === "lore" || saoPanel === "lore" || loreFull) { try { renderRPG(); } catch {} } }
+// a reply arrived: the scan before it was for this reply
+loreOn("MESSAGE_RECEIVED", (mesId, type) => loreAttach(mesId));
+function loreAttach(mesId, tries = 0) {
+  if (!loreGen) return;
+  const gen = loreGen;
+  if (gen.recId && loreBuilding.has(gen.recId) && tries < 40) { setTimeout(() => loreAttach(mesId, tries + 1), 25); return; }
+  if (gen.type === "quiet") return;         // background generation: it isn't this message
+  loreGen = null;
+  let ctx = null; try { ctx = SillyTavern.getContext(); } catch {}
+  const id = Number(mesId);
+  const msg = ctx?.chat?.[id];
+  const rec = (gen.recId && loreRecords().find((r) => r.id === gen.recId))
+    || { id: `l${Date.now().toString(36)}`, t: Date.now(), type: gen.type, entries: [], skipped: [], steps: 0 };
+  rec.live = false;
+  rec.mes = Number.isFinite(id) ? id : null;
+  rec.swipe = Number.isFinite(msg?.swipe_id) ? msg.swipe_id : null;
+  rec.name = msg?.name || "";
+  loreSaveRecord(rec);
+  if (!loreSel || loreSel === rec.id) loreSel = null;
+  loreRefresh();
+}
+// background and impersonate generations never send MESSAGE_RECEIVED: keep their record when they end
+["GENERATION_ENDED", "GENERATION_STOPPED"].forEach((n) => loreOn(n, () => {
+  const gen = loreGen;
+  setTimeout(function done(tries = 0) {
+    if (!gen || loreGen !== gen) return;    // the reply arrived, or another generation began
+    if (gen.recId && loreBuilding.has(gen.recId) && tries < 40) { setTimeout(() => done(tries + 1), 25); return; }
+    loreGen = null;
+    const rec = gen.recId && loreRecords().find((r) => r.id === gen.recId);
+    if (!rec) return;
+    rec.live = false; rec.mes = null;
+    rec.bg = gen.type === "quiet" || gen.type === "impersonate" ? gen.type : "stopped";
+    loreSaveRecord(rec);
+    loreRefresh();
+  }, 400);
+}));
+loreOn("CHAT_CHANGED", () => { loreSel = null; loreQuery = ""; loreGen = null; });
+
+// ---- the tab ----
+const LORE_HOW = {
+  chat:   { tag: "Chat",      tip: "A keyword was in the recent messages" },
+  rec:    { tag: "Recursion", tip: "A keyword was in another entry's text" },
+  const:  { tag: "Always",    tip: "Set to always on (constant)" },
+  sticky: { tag: "Sticky",    tip: "Still active from an earlier message (sticky)" },
+  forced: { tag: "Forced",    tip: "Forced on with @@activate" },
+  card:   { tag: "Card",      tip: "A keyword was in the character card, persona or Author's Note" },
+  vector: { tag: "Vector",    tip: "Picked by vector search" },
+  ext:    { tag: "Other",     tip: "Activated by an extension, vector search or a rule the HUD can't see" },
+};
+function loreRecLabel(r) {
+  const when = (() => { try { return new Date(r.t).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }); } catch { return ""; } })();
+  if (r.live) return `Sending… · ${when}`;
+  if (r.mes === null || r.mes === undefined) return `${r.bg === "impersonate" ? "Impersonate" : r.bg === "quiet" ? "Background generation" : r.bg === "stopped" ? "No reply (stopped or failed)" : "Generation"} · ${when}`;
+  return `Message #${r.mes}${r.swipe ? ` · swipe ${r.swipe + 1}` : ""} · ${when}`;
+}
+function loreReason(r, byId, books = false) {
+  if (r.how === "rec") {
+    const src = byId.get(r.from[0]);
+    const more = r.from.length > 1 ? ` (+${r.from.length - 1})` : "";
+    // in the Both view, say so when the chain crosses into another book
+    const cross = books && src && src.w !== r.w ? ` <i>(${escHtml(src.w)})</i>` : "";
+    return `from <b>${escHtml(src ? src.title : "another entry")}</b>${cross}${more} · “${escHtml(r.key)}”`;
+  }
+  if (r.how === "chat") return `“${escHtml(r.key)}” in the chat`;
+  if (r.how === "card") return `“${escHtml(r.key)}” in ${escHtml(r.where || "the card")}`;
+  if (r.how === "sticky") return r.stk == null ? "Still active from an earlier message" : `Still active from an earlier message · ${loreLeft(r.stk)}`;
+  return escHtml(LORE_HOW[r.how]?.tip || "");
+}
+const loreLeft = (n) => n > 0 ? `${n} more message${n === 1 ? "" : "s"}` : "ends after this one";
+function loreTags(r) {
+  const how = LORE_HOW[r.how] || LORE_HOW.ext;
+  const main = r.how === "sticky" && r.stk != null
+    ? `<span class="tag sticky" title="${escAttr(`${how.tip}: ${loreLeft(r.stk)}`)}">Sticky · ${r.stk}</span>`
+    : `<span class="tag ${r.how}" title="${escAttr(how.tip)}">${how.tag}</span>`;
+  // newly in by keyword, and set to stay on afterwards
+  const also = r.how !== "sticky" && r.stk != null
+    ? `<span class="tag sticky" title="${escAttr(`Sticky: stays on for ${loreLeft(r.stk)}`)}">Sticky · ${r.stk}</span>` : "";
+  return `<span class="tags">${main}${also}</span>`;
+}
+// Each lorebook gets a colour in the Both view, so a chain that crosses books
+// shows where every entry lives.
+const LORE_BOOK_COLORS = ["#64b5f6", "#ffb74d", "#81c784", "#e57373", "#ba68c8", "#4dd0e1", "#f06292", "#d4e157", "#a1887f", "#90a4ae"];
+function loreRow(r, byId, kids, depth, bookColor = null) {
+  const how = LORE_HOW[r.how] || LORE_HOW.ext;
+  const set = kids.get(r.id) || [];
+  const keyList = (r.keys || []).map((k) => `<span class="k${k === r.key ? " hit" : ""}">${escHtml(k)}</span>`).join("");
+  const secList = (r.sec || []).map((k) => `<span class="k sec">${escHtml(k)}</span>`).join("");
+  const alsoFrom = r.from.length > 1 ? `<div class="m">Also in: ${r.from.slice(1).map((f) => escHtml(byId.get(f)?.title || f)).join(", ")}</div>` : "";
+  const set_ = set.length ? `<div class="m">Set off: ${set.map((c) => escHtml(c.title)).join(", ")}</div>` : "";
+  const hay = `${r.title}\n${r.w}\n${(r.keys || []).join(" ")}`.toLowerCase();
+  return `<details class="rpg-lore-row${depth ? " kid" : ""}${bookColor ? " bk" : ""}" data-text="${escAttr(hay)}" style="--d:${depth}${bookColor ? `; --bk:${bookColor}` : ""}">
+    <summary>${loreTags(r)}<span class="t">${escHtml(r.title)}${bookColor ? `<span class="bkn">${escHtml(r.w)}</span>` : ""}</span><span class="why">${loreReason(r, byId, !!bookColor)}</span></summary>
+    <div class="rpg-lore-more">
+      <div class="m">${escHtml(r.w || "")} · entry ${escHtml(String(r.uid))}${r.loop ? ` · step ${r.loop}` : ""}${r.norec ? " · its text doesn't trigger others" : ""}</div>
+      ${r.stk != null ? `<div class="m">Sticky${r.stkN ? ` (${r.stkN} message${r.stkN === 1 ? "" : "s"})` : ""}: ${r.how === "sticky" ? "stays on for" : "now stays on for"} ${loreLeft(r.stk)}</div>` : ""}
+      ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
+      ${alsoFrom}${set_}
+      ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
+      ${r.secAt ? `<div class="m">Secondary keyword: ${escHtml(r.secAt)}</div>` : ""}
+      ${r.diag ? `<div class="m">${escHtml(r.diag.notes?.[0] || "")}</div>` : ""}
+      <div class="rpg-lore-acts">
+        ${r.how === "ext" || r.how === "vector" ? `<button class="rpg-lore-why" data-id="${escAttr(r.id)}">Why ${r.how === "vector" ? "Vector" : "Other"}?</button>` : ""}
+        ${r.len > (r.text || "").length ? `<button class="rpg-lore-fulltext" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}">Show full text</button>` : ""}
+        <button class="rpg-lore-open" data-w="${escAttr(r.w)}" data-uid="${escAttr(String(r.uid))}" data-title="${escAttr(r.title)}">Open in lorebook</button>
+      </div>
+    </div>
+  </details>`;
+}
+function loreHtml(inFull = false) {
+  if (loreFull && !inFull) {
+    return `<div class="rpg-lore"><p class="rpg-notes-empty">Lore is open full screen.</p><div class="rpg-notes-row"><button id="rpg-lore-fs">Close full screen</button></div></div>`;
+  }
+  const fsBtn = `<button id="rpg-lore-fs" title="${loreFull ? "Close full screen" : "Full screen"}" aria-label="${loreFull ? "Close full screen" : "Full screen"}">${loreFull
+    ? `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`
+    : `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`}</button>`;
+  const recs = loreRecords();
+  if (!recs.length) {
+    return `<div class="rpg-lore">${inFull ? `<div class="rpg-notes-row top"><span class="rpg-lore-which">Lore</span>${fsBtn}</div>` : ""}<p class="rpg-notes-empty">No lorebook activity recorded in this chat yet. Send a message or swipe, and the entries that go into it show up here as soon as you send, with what triggered each one.</p>${inFull ? "" : `<div class="rpg-notes-row">${fsBtn}</div>`}</div>`;
+  }
+  const at = loreAt(recs);
+  const rec = recs[at];
+  const byId = new Map(rec.entries.map((r) => [r.id, r]));
+  const kids = new Map();
+  rec.entries.forEach((r) => { if (r.how === "rec" && r.from[0]) { const l = kids.get(r.from[0]) || []; l.push(r); kids.set(r.from[0], l); } });
+  const books = [...new Set(rec.entries.map((r) => r.w))];
+  const recCount = rec.entries.filter((r) => r.how === "rec").length;
+  const sum = rec.entries.length
+    ? `${rec.entries.length} entr${rec.entries.length === 1 ? "y" : "ies"} · ${books.length} book${books.length === 1 ? "" : "s"}${recCount ? ` · ${recCount} by recursion` : ""}`
+    : "No lorebook entries went into this one.";
+  let body = "";
+  if (loreView === "chain" || loreView === "both") {
+    const both = loreView === "both";
+    const colorOf = new Map(books.map((w, i) => [w, LORE_BOOK_COLORS[i % LORE_BOOK_COLORS.length]]));
+    const seen = new Set();
+    const walk = (r, d) => {
+      if (seen.has(r.id)) return "";
+      seen.add(r.id);
+      return loreRow(r, byId, kids, Math.min(d, 6), both ? colorOf.get(r.w) : null) + (kids.get(r.id) || []).map((c) => walk(c, d + 1)).join("");
+    };
+    const roots = rec.entries.filter((r) => !(r.how === "rec" && byId.has(r.from[0])));
+    const order = ["chat", "card", "const", "sticky", "forced", "vector", "ext", "rec"];
+    // Both: chains that start in the same book sit together, books in order
+    roots.sort((a, b) => (both ? books.indexOf(a.w) - books.indexOf(b.w) : 0) || order.indexOf(a.how) - order.indexOf(b.how));
+    const legend = both && books.length ? `<div class="rpg-lore-legend">${books.map((w) =>
+      `<span class="lg" style="--bk:${colorOf.get(w)}"><i></i>${escHtml(w)} <b>${rec.entries.filter((r) => r.w === w).length}</b></span>`).join("")}</div>` : "";
+    body = legend + roots.map((r) => walk(r, 0)).join("") + rec.entries.filter((r) => !seen.has(r.id)).map((r) => loreRow(r, byId, kids, 0, both ? colorOf.get(r.w) : null)).join("");
+  } else {
+    body = books.map((w) => `<div class="rpg-lore-book">${escHtml(w)}</div>` +
+      rec.entries.filter((r) => r.w === w).map((r) => loreRow(r, byId, kids, 0)).join("")).join("");
+  }
+  const skipped = rec.skipped?.length ? `<details class="rpg-lore-skip"><summary>Matched but left out (${rec.skipped.length})</summary>
+      ${rec.skipped.map((s) => `<div class="m"><b>${escHtml(s.title)}</b> · ${escHtml(s.w)} · ${s.why === "budget" ? "over the lorebook token budget" : "lost its probability roll"}</div>`).join("")}
+    </details>` : "";
+  // The controls stay at the top while the list scrolls: all of them full screen
+  // and in Lore & Notes only, just the search box and full-screen button in the tab.
+  const whole = inFull || !!uiSettings.loreOnly;
+  const search = rec.entries.length >= LORE_SEARCH_AT
+    ? `<input type="search" id="rpg-lore-search" class="rpg-note-in" placeholder="Search entries, books, keywords" value="${escAttr(loreQuery)}">` : "";
+  const nav = `<div class="rpg-notes-row top">
+      <button id="rpg-lore-older" ${at >= recs.length - 1 ? "disabled" : ""} title="Older">‹</button>
+      <span class="rpg-lore-which">${escHtml(loreRecLabel(rec))}</span>
+      <button id="rpg-lore-newer" ${at <= 0 ? "disabled" : ""} title="Newer">›</button>
+      ${whole ? fsBtn : ""}
+    </div>
+    <div class="rpg-notes-row top">
+      <span class="rpg-notes-seg">
+        <button data-lore-view="chain" class="${loreView === "chain" ? "on" : ""}">Chain</button><button data-lore-view="both" class="${loreView === "both" ? "on" : ""}" title="The chain, with each entry's lorebook shown">Both</button><button data-lore-view="books" class="${loreView === "books" ? "on" : ""}">By book</button>
+      </span>
+      <span class="rpg-lore-acts2">
+        ${inFull || (uiSettings.loreOnly && (uiSettings.skin || "classic") === "sao") ? `<button id="rpg-lore-report" title="Every entry and why it got in, to copy">Report</button>` : ""}
+        ${rec.mes !== null && rec.mes !== undefined ? `<button id="rpg-lore-goto">Go to message</button>` : ""}
+      </span>
+    </div>
+    <div class="rpg-notes-meta">${escHtml(sum)}${rec.live ? " · the reply is still being written" : ""}</div>`;
+  const head = whole
+    ? `<div class="rpg-lore-head ${loreSkinKind()}">${nav}${search}</div>`
+    : `${nav}<div class="rpg-lore-head slim ${loreSkinKind()}">${search || `<span class="sp"></span>`}${fsBtn}</div>`;
+  return `<div class="rpg-lore">
+    ${head}
+    <div class="rpg-lore-list">${body}</div>
+    <p class="rpg-notes-empty" id="rpg-lore-none" style="display:none">No entries match.</p>
+    ${skipped}
+    ${(uiSettings.skin || "classic") === "sao" && !inFull ? "" : LORE_JUMPS}
+  </div>`;
+}
+const loreSkinKind = () => { const sk = uiSettings.skin || "classic"; return sk === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic"; };
+// jump to the top / bottom, shown only when there's somewhere to jump to (SAO's panel has its own)
+const LORE_JUMPS = `<div class="rpg-lore-jumps"><div class="in">
+  <button class="rpg-lore-jump up" title="Back to the top"><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.5 7.5L6 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <button class="rpg-lore-jump down" title="To the bottom"><svg viewBox="0 0 12 12" width="11" height="11" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+</div></div>`;
+function loreBindJumps(root) {
+  root.querySelectorAll(".rpg-lore-jumps").forEach((j) => {
+    const box = j.closest(".rpg-lore-fs-body") || j.closest('[data-scroll-key^="c:body:"]');
+    const up = j.querySelector(".up"), down = j.querySelector(".down");
+    if (!box || !up || !down) return;
+    const update = () => {
+      const room = box.scrollHeight - box.clientHeight;
+      up.classList.toggle("show", room > 24 && box.scrollTop > 40);
+      down.classList.toggle("show", room > 24 && box.scrollTop < room - 40);
+    };
+    if (box.dataset.loreJumps !== "1") { box.dataset.loreJumps = "1"; box.addEventListener("scroll", () => { const jj = box.querySelector(".rpg-lore-jumps"); if (jj) jj._u?.(); }, { passive: true }); }
+    j._u = update;
+    update();
+    // opening or closing an entry changes how far there is to go
+    root.querySelectorAll(".rpg-lore-row, .rpg-lore-skip").forEach((d) => d.addEventListener("toggle", update));
+    up.onclick = (e) => { e.stopPropagation(); box.scrollTo({ top: 0, behavior: "smooth" }); };
+    down.onclick = (e) => { e.stopPropagation(); box.scrollTo({ top: box.scrollHeight, behavior: "smooth" }); };
+  });
+}
+function bindLore(root) {
+  if (!root?.querySelector?.(".rpg-lore")) return;
+  loreBindJumps(root);
+  const $ = (sel) => root.querySelector(sel);
+  const recs = loreRecords();
+  const at = loreAt(recs);
+  const btn = (sel, fn) => { const el = $(sel); if (el) el.onclick = (e) => { e.stopPropagation(); fn(el); }; };
+  btn("#rpg-lore-older", () => { if (recs[at + 1]) { loreSel = recs[at + 1].id; renderRPG(); } });
+  btn("#rpg-lore-newer", () => { if (recs[at - 1]) { loreSel = recs[at - 1].id; renderRPG(); } });
+  btn("#rpg-lore-goto", () => {
+    const m = recs[at]?.mes;
+    const el = document.querySelector(`#chat .mes[mesid="${m}"]`);
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    else if (window.toastr) hudToast.info("That message isn't loaded in the chat view.");
+  });
+  root.querySelectorAll("[data-lore-view]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreView = b.dataset.loreView; renderRPG(); });
+  root.querySelectorAll(".rpg-lore summary").forEach((s) => s.addEventListener("click", (e) => e.stopPropagation()));
+  btn("#rpg-lore-fs", () => { loreFull = !loreFull; renderRPG(); });
+  root.querySelectorAll(".rpg-lore-why").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openLoreReport(b.dataset.id); });
+  btn("#rpg-lore-report", () => openLoreReport());
+  root.querySelectorAll(".rpg-lore-open").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreOpenEntry(b.dataset.w, b.dataset.uid, b.dataset.title); });
+  root.querySelectorAll(".rpg-lore-fulltext").forEach((b) => b.onclick = async (e) => {
+    e.stopPropagation();
+    const box = b.closest(".rpg-lore-more")?.querySelector(".x");
+    b.disabled = true; b.textContent = "Loading…";
+    try {
+      const data = await SillyTavern.getContext().loadWorldInfo(b.dataset.w);
+      const ent = Object.values(data?.entries || {}).find((x) => String(x.uid) === b.dataset.uid);
+      if (!ent) throw new Error("gone");
+      if (box?.classList.contains("x")) box.textContent = String(ent.content ?? "");
+      b.remove();
+    } catch {
+      b.disabled = false; b.textContent = "Show full text";
+      if (window.toastr) hudToast.info("Couldn't load that entry. It may have been changed or deleted.");
+    }
+  });
+  const se = $("#rpg-lore-search");
+  if (se) {
+    ["click", "keydown"].forEach((ev) => se.addEventListener(ev, (e) => e.stopPropagation()));
+    const apply = () => {
+      const q = se.value.trim().toLowerCase();
+      let shown = 0;
+      root.querySelectorAll(".rpg-lore-list .rpg-lore-row").forEach((r) => { const hit = !q || String(r.dataset.text || "").includes(q); r.style.display = hit ? "" : "none"; if (hit) shown++; });
+      root.querySelectorAll(".rpg-lore-book").forEach((h) => { h.style.display = q ? "none" : ""; });
+      const none = $("#rpg-lore-none"); if (none) none.style.display = shown ? "none" : "";
+    };
+    se.oninput = () => { loreQuery = se.value; apply(); };
+    if (loreQuery) apply();
+  }
+}
+
+// Open SillyTavern's lorebook editor at this entry: open the book, find the
+// entry (searching for it if it's on another page), unfold it and flash it.
+const loreWait = (fn, ms) => new Promise((res) => {
+  const t0 = Date.now();
+  const tick = () => { const v = fn(); if (v || Date.now() - t0 > ms) res(v || null); else setTimeout(tick, 120); };
+  tick();
+});
+async function loreOpenEntry(world, uid, title) {
+  const jq = window.jQuery;
+  if (loreFull) { loreFull = false; renderRPG(); }
+  try {
+    if (typeof loreWi?.openWorldInfoEditor === "function") loreWi.openWorldInfoEditor(world);
+    else if (jq) {
+      if (!jq("#WorldInfo").is(":visible")) jq("#WIDrawerIcon").trigger("click");
+      const sel = document.getElementById("world_editor_select");
+      const opt = sel && [...sel.options].find((o) => o.textContent.trim() === world);
+      if (opt) { sel.value = opt.value; jq(sel).trigger("change"); }
+    }
+  } catch (err) { console.warn("RPG HUD: couldn't open the lorebook", err); }
+  const q = `#world_popup_entries_list .world_entry[uid="${String(uid).replace(/"/g, "")}"]`;
+  await new Promise((r) => setTimeout(r, 350));          // let the book's page render
+  await loreWait(() => document.querySelector("#world_popup_entries_list .world_entry"), 2500);
+  let el = await loreWait(() => document.querySelector(q), 400);
+  if (!el) {
+    // on another page of the book: search for it
+    const se = document.getElementById("world_info_search");
+    if (se) { se.value = title || ""; se.dispatchEvent(new Event("input", { bubbles: true })); try { jq?.(se).trigger("input"); } catch {} }
+    el = await loreWait(() => document.querySelector(q), 3000);
+  }
+  if (!el) { if (window.toastr) hudToast.info(`Couldn't find "${title}" in ${world}. It may have been moved or deleted.`); return; }
+  const body = el.querySelector(".inline-drawer-content");
+  if (body && getComputedStyle(body).display === "none") (el.querySelector(".inline-drawer-toggle") || el.querySelector(".inline-drawer-icon"))?.click();
+  el.scrollIntoView({ behavior: "smooth", block: "start" });
+  el.classList.add("rpg-lore-flash");
+  setTimeout(() => el.classList.remove("rpg-lore-flash"), 1800);
+}
+
+// the full-screen Lore view, styled after the current skin
+function renderLoreFull() {
+  let el = document.getElementById("rpg-lore-full");
+  if (!loreFull) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "rpg-lore-full";
+    ["click", "pointerdown", "touchstart", "keydown"].forEach((ev) => el.addEventListener(ev, (e) => e.stopPropagation()));
+    document.body.appendChild(el);
+  }
+  const skin = uiSettings.skin || "classic";
+  const kind = skin === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic";
+  el.className = kind;
+  const src = (skin === "sao" && hudOne(".rpg-sao-panel")) || document.getElementById("rpg-hud-container");
+  let font = "";
+  try { font = src ? getComputedStyle(src).fontFamily : ""; } catch {}
+  el.style.fontFamily = font || (kind === "classic" ? (uiSettings.fontFamily || "'Courier New', Courier, monospace") : sysFontStack());
+  const keep = el.querySelector(".rpg-lore-fs-body")?.scrollTop || 0;
+  el.innerHTML = `<div class="rpg-lore-fs-body">${loreHtml(true)}</div>`;
+  const body = el.querySelector(".rpg-lore-fs-body");
+  if (body) body.scrollTop = keep;
+  bindLore(el);
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && loreFull) { loreFull = false; try { renderRPG(); } catch {} } }, true);
+
+const LORE_CSS = `
+.rpg-lore{display:flex; flex-direction:column; gap:5px}
+.rpg-lore button{font:inherit; color:inherit; cursor:pointer}
+.rpg-lore button:disabled{opacity:.35; cursor:default}
+.rpg-lore .rpg-notes-row.top > button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 9px; font-size:.95em}
+.rpg-lore-which{flex:1; text-align:center; font-weight:bold; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.rpg-lore-list{display:flex; flex-direction:column; gap:3px}
+.rpg-lore-book{font-weight:bold; opacity:.8; margin:4px 0 0; font-size:.9em; letter-spacing:.03em}
+.rpg-lore-row{margin-left:calc(var(--d, 0) * 12px); border:1px solid rgba(127,127,127,.3); border-radius:3px; background:rgba(127,127,127,.07); position:relative}
+.rpg-lore-row.kid{border-left:2px solid rgba(170,140,230,.6)}
+/* Both: a stripe in the book's colour, and the book's name by the title */
+.rpg-lore-row.bk{box-shadow:inset 3px 0 0 var(--bk)}
+.rpg-lore-row.bk > summary{padding-left:9px}
+.rpg-lore-row .bkn{margin-left:6px; font-weight:normal; font-size:.78em; color:var(--bk); opacity:.95; white-space:nowrap}
+.rpg-lore-row .why i{font-style:normal; opacity:.8}
+.rpg-lore-legend{display:flex; flex-wrap:wrap; gap:4px 10px; font-size:.85em; margin:0 0 2px}
+.rpg-lore-legend .lg{display:inline-flex; align-items:center; gap:4px; opacity:.9}
+.rpg-lore-legend .lg i{width:9px; height:9px; border-radius:2px; background:var(--bk); display:inline-block}
+.rpg-lore-legend .lg b{opacity:.65; font-weight:normal}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-row .bkn{filter:brightness(.62) saturate(1.3)}
+.rpg-lore-row > summary{list-style:none; cursor:pointer; display:grid; grid-template-columns:auto 1fr; gap:1px 6px; align-items:center; padding:4px 6px}
+.rpg-lore-row > summary::-webkit-details-marker{display:none}
+.rpg-lore-row .t{font-weight:bold; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.rpg-lore-row .why{grid-column:1 / -1; opacity:.75; font-size:.88em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.rpg-lore-row[open] .why{white-space:normal}
+.rpg-lore .tag{font-size:.72em; letter-spacing:.04em; text-transform:uppercase; padding:1px 5px; border-radius:2px; border:1px solid currentColor; line-height:1.3}
+.rpg-lore .tag.chat{color:#7fc8ff} .rpg-lore .tag.rec{color:#c3a6ff} .rpg-lore .tag.const{color:#c9c9c9}
+.rpg-lore .tag.sticky{color:#ffc266} .rpg-lore .tag.card{color:#8fe3b0} .rpg-lore .tag.forced,.rpg-lore .tag.vector,.rpg-lore .tag.ext{color:#ff9e9e}
+.rpg-lore-more{padding:0 7px 6px; display:flex; flex-direction:column; gap:3px; font-size:.92em}
+.rpg-lore .m{opacity:.7; font-size:.92em}
+.rpg-lore .keys{display:flex; flex-wrap:wrap; gap:3px}
+.rpg-lore .k{border:1px solid rgba(127,127,127,.45); border-radius:2px; padding:0 4px; font-size:.9em}
+.rpg-lore .k.hit{border-color:currentColor; font-weight:bold}
+.rpg-lore .k.sec{border-style:dashed; opacity:.75}
+.rpg-lore .x{white-space:pre-wrap; opacity:.85; background:rgba(0,0,0,.2); border-radius:3px; padding:4px 6px; max-height:180px; overflow:auto}
+.rpg-lore-full{align-self:flex-start; background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
+.rpg-lore-skip > summary{cursor:pointer; opacity:.75; font-size:.9em; margin-top:4px}
+.rpg-lore-skip .m{margin:2px 0 0 10px}
+/* SAO's panel is light: deeper tag colours */
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.chat{color:#1d6fb8} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.rec{color:#7046c8} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.const{color:#666}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.sticky{color:#b26b00} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .tag.card{color:#1f8a4c}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore :is(.tag.forced,.tag.vector,.tag.ext){color:#c43c3c}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-row.kid{border-left-color:rgba(112,70,200,.55)}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore .x{background:rgba(0,0,0,.06)}
+.rpg-lore .tags{display:inline-flex; gap:3px; align-items:center}
+.rpg-lore-acts{display:flex; flex-wrap:wrap; gap:5px}
+.rpg-lore-acts button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
+#rpg-lore-fs{display:inline-grid; place-items:center; min-width:26px}
+.rpg-lore-acts2{display:inline-flex; gap:5px}
+.rpg-lore-acts2 button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 9px; font-size:.95em}
+/* the controls that follow the list as it scrolls */
+.rpg-lore-head{position:sticky; top:-5px; z-index:4; display:flex; flex-direction:column; gap:5px; margin:-5px -5px 0; padding:5px 5px 6px}
+.rpg-lore-head.slim{flex-direction:row; align-items:center; gap:5px; margin:0 -5px; padding:4px 5px 5px}
+.rpg-lore-head.slim .sp{flex:1}
+.rpg-lore-head.slim #rpg-lore-search{flex:1; min-width:0}
+.rpg-lore-head.slim #rpg-lore-fs, .rpg-lore-head #rpg-lore-fs{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 9px; align-self:stretch}
+.rpg-lore-head.classic{background:rgba(10,10,10,.93)}
+.rpg-lore-head.system{background:rgba(6,14,28,.93)}
+.rpg-lore-head.fog{background:rgba(27,28,33,.93)}
+.rpg-lore-head.sao{background:var(--rpg-sao-panel, #f1f0ee)}
+.rpg-sao-body .rpg-lore-head{top:-11px; margin:-11px -16px 0; padding:11px 16px 6px}
+.rpg-sao-body .rpg-lore-head.slim{margin:0 -16px; padding:4px 16px 5px}
+#rpg-lore-full .rpg-lore-head{top:-12px; margin:-12px -14px 0; padding:12px 14px 7px}
+#rpg-lore-full.classic .rpg-lore-head{background:rgba(13,13,13,.95)}
+#rpg-lore-full.system .rpg-lore-head{background:rgba(5,12,24,.95)}
+#rpg-lore-full.fog .rpg-lore-head{background:rgba(32,33,39,.95)}
+#rpg-lore-full.sao .rpg-lore-head{background:rgba(241,240,238,.96)}
+.rpg-lore-jumps{position:sticky; bottom:2px; height:0; z-index:3; pointer-events:none}
+.rpg-lore-jumps .in{position:absolute; right:0; bottom:0; display:flex; flex-direction:column; gap:5px}
+.rpg-lore-jump{width:26px; height:26px; border-radius:50%; padding:0; display:grid; place-items:center; cursor:pointer;
+  color:#fff; background:rgba(40,40,44,.45); border:1px solid rgba(160,160,170,.7);
+  opacity:0; transform:scale(.8); pointer-events:none; transition:opacity .2s, transform .2s, background .2s}
+.rpg-lore-jump svg{display:block}
+.rpg-lore-jump.show{opacity:.5; transform:none; pointer-events:auto}
+.rpg-lore-jump.show:hover, .rpg-lore-jump.show:focus-visible{opacity:.95; background:rgba(40,40,44,.65)}
+#rpg-lore-full.sao .rpg-lore-jump{color:#3b3b3b; background:rgba(255,255,255,.6); border-color:#9a968f}
+.rpg-lore-flash{outline:2px solid #ffd54f !important; outline-offset:2px; transition:outline-color 1.6s}
+
+/* full screen */
+#rpg-lore-full{position:fixed; inset:0; z-index:10050; display:flex; justify-content:center; box-sizing:border-box;
+  padding:max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  font-size:15px; line-height:1.35}
+#rpg-lore-full .rpg-lore-fs-body{width:100%; max-width:900px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch;
+  padding:12px 14px 24px; box-sizing:border-box; border-radius:4px}
+#rpg-lore-full .rpg-lore .rpg-notes-row.top > button, #rpg-lore-full .rpg-notes-seg button{padding:4px 11px}
+#rpg-lore-full .rpg-lore .x{max-height:none}
+#rpg-lore-full.classic{background:rgba(0,0,0,.72)}
+#rpg-lore-full.classic .rpg-lore-fs-body{background:#0d0d0d; color:#ddd; border:2px solid #C0A040}
+#rpg-lore-full.system{background:rgba(2,6,14,.6)}
+#rpg-lore-full.system .rpg-lore-fs-body{background:rgba(5,12,24,.97); color:#dff1ff; border:1px solid rgba(143,208,255,.55); box-shadow:0 0 18px rgba(90,170,255,.35), inset 0 0 14px rgba(60,140,230,.15)}
+#rpg-lore-full.fog{background:rgba(8,8,10,.6)}
+#rpg-lore-full.fog .rpg-lore-fs-body{background:linear-gradient(180deg, #24252b, #15151a); color:#e6e6ec; border:1px solid rgba(205,208,218,.45); box-shadow:0 8px 30px rgba(0,0,0,.6)}
+#rpg-lore-full.sao{background:rgba(20,24,30,.45)}
+#rpg-lore-full.sao .rpg-lore-fs-body{background:#f1f0ee; color:#3b3b3b; border:1px solid #d8d6d2; box-shadow:0 8px 30px rgba(0,0,0,.35)}
+`;
+(() => { try { const st = document.createElement("style"); st.id = "rpg-lore-css"; st.textContent = LORE_CSS; document.head.appendChild(st); } catch {} })();
 
 // =====================================================================
 // SETTINGS TRANSFER
@@ -7822,7 +9100,7 @@ function saoSaveListEdit() {
 }
 
 function saoBindListEditor() {
-  document.querySelectorAll(".rpg-quest-edit").forEach((el) => {
+  hudAll(".rpg-quest-edit").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const items = (Array.isArray(rpgState.quests) ? rpgState.quests : []).map(String);
@@ -7830,7 +9108,7 @@ function saoBindListEditor() {
       renderRPG();
     };
   });
-  document.querySelectorAll(".rpg-sao-ico[data-list]").forEach((el) => {
+  hudAll(".rpg-sao-ico[data-list]").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const { display } = getActiveData();
@@ -7842,7 +9120,7 @@ function saoBindListEditor() {
       renderRPG();
     };
   });
-  const box = document.querySelector(".rpg-sao-leditor");
+  const box = hudOne(".rpg-sao-leditor");
   if (!box || !saoListEdit) return;
   box.querySelectorAll(".rpg-sao-ledit-text").forEach((el) => {
     el.oninput = () => { const r = saoListEdit.rows[+el.dataset.i]; if (r) r.text = el.value; };
@@ -7871,7 +9149,7 @@ function saoBindListEditor() {
   one("rpg-sao-ledit-add", () => {
     saoListEdit.rows.push({ text: "", orig: "" });
     renderRPG();
-    requestAnimationFrame(() => { const t = document.querySelectorAll(".rpg-sao-ledit-text"); t[t.length - 1]?.focus(); });
+    requestAnimationFrame(() => { const t = hudAll(".rpg-sao-ledit-text"); t[t.length - 1]?.focus(); });
   });
   one("rpg-sao-ledit-cancel", () => { saoListEdit = null; renderRPG(); });
   one("rpg-sao-ledit-save", saoSaveListEdit);
@@ -7972,7 +9250,7 @@ function saoBindMasteryEditor() {
     renderRPG();
   };
 
-  const body = document.querySelector(".rpg-sao-mseditor");
+  const body = hudOne(".rpg-sao-mseditor");
   if (!body || !saoMasteryEdit) return;
 
   const field = (cls, key) => body.querySelectorAll(cls).forEach((el) => {
@@ -7992,7 +9270,7 @@ function saoBindMasteryEditor() {
     saoMasteryEdit.push({ name: "", curr: "0", max: "100", tail: "", orig: "" });
     renderRPG();
     requestAnimationFrame(() => {
-      const names = document.querySelectorAll(".rpg-sao-ms-name");
+      const names = hudAll(".rpg-sao-ms-name");
       names[names.length - 1]?.focus();
     });
   });
@@ -8168,7 +9446,7 @@ function rewriteMeterHistory(who, edits, depth) {
 }
 
 function saoBindMeterEditor() {
-  const body = document.querySelector(".rpg-sao-meditor");
+  const body = hudOne(".rpg-sao-meditor");
   const edit = document.getElementById("rpg-sao-m-edit");
   if (edit) edit.onclick = (e) => { e.stopPropagation(); saoStartMeterEdit(); renderRPG(); };
   if (!body || !saoMeterEdit) return;
@@ -8224,7 +9502,7 @@ function saoBindMeterEditor() {
     saoMeterEdit.push({ name: "", curr: "0", max: "100", color: "#26a69a", custom: false, icon: "", orig: "" });
     renderRPG();
     requestAnimationFrame(() => {
-      const names = document.querySelectorAll(".rpg-sao-m-name");
+      const names = hudAll(".rpg-sao-m-name");
       names[names.length - 1]?.focus();
     });
   });
@@ -8353,7 +9631,7 @@ function saoRestoreScroll(root) {
 
 // Jump-to-top / jump-to-bottom, shown only when there's somewhere to jump to.
 function saoBindJumps() {
-  document.querySelectorAll(".rpg-sao-panel").forEach((panel) => {
+  hudAll(".rpg-sao-panel").forEach((panel) => {
     const body = panel.querySelector(".rpg-sao-body");
     const up = panel.querySelector(".rpg-sao-jumpto.up");
     const down = panel.querySelector(".rpg-sao-jumpto.down");
@@ -8387,6 +9665,7 @@ let turnUndo = null;   // { key, idx, before, after }
 
 function setMessageText(msg, text) {
   msg.mes = text;
+  bumpScanEpoch();             // cached reads of the chat are out of date
   // the active swipe keeps its own copy; without this, swiping away and back
   // would bring the undone state straight back
   if (Array.isArray(msg.swipes) && Number.isInteger(msg.swipe_id) && msg.swipe_id in msg.swipes) {
@@ -8690,13 +9969,40 @@ function hudFitWidthToTabs() {
   return true;
 }
 
+// ---- Lore & Notes only ----
+function setLoreOnly(on) {
+  uiSettings.loreOnly = !!on;
+  saveUiSettings();
+  if (on) { if (!["lore", "notes"].includes(activeTab)) activeTab = "lore"; if (saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null; }
+  if (window.toastr) hudToast.info(on ? "Lore & Notes only: RPG features are off." : "RPG features are back on.");
+  renderRPG();
+  if (!on) { try { checkMessage(); } catch {} }   // read the chat again
+}
+function saoTabsShown() {
+  return uiSettings.loreOnly ? SAO_TABS.filter((t) => ["lore", "notes", "gear"].includes(t.id)) : SAO_TABS;
+}
+// the header that replaces the status window
+function loreOnlyHeadHtml(SYS, borderColor) {
+  if (SYS) {
+    return `<div class="sys-head">
+      <span class="sys-kind"></span>
+      <div class="sys-plate">LORE</div>
+      <div class="sys-ctl"><button id="rpg-min-btn" title="Minimize" style="cursor:pointer; font-size:12px; padding:0; font-weight:bold; line-height:18px; box-sizing:border-box;">_</button></div>
+    </div>`;
+  }
+  return `<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; padding-bottom:5px; border-bottom:1px solid ${borderColor}; min-height:24px;">
+    <span style="font-weight:bold; color:#C0A040; letter-spacing:.04em;">📖 Lore &amp; Notes</span>
+    <button id="rpg-min-btn" title="Minimize" style="background:#444; border:1px solid #777; color:#fff; cursor:pointer; font-size:12px; padding:0; width:36px; height:20px; font-weight:bold; line-height:18px; box-sizing:border-box;">_</button>
+  </div>`;
+}
+
 // the list box's height: what you dragged it to, and 130px more while an editor is open
 function hudBodyHeight() {
   const h = Math.max(56, Math.round(Number(uiSettings.hudBodyH) || 110));   // no fixed cap; fitting to the screen trims it
   return classicEditorOpen() ? h + 130 : h;
 }
 function classicEditorOpen() {
-  if (activeTab === "notes") return true;          // notes get the tall box, for writing
+  if (activeTab === "notes" || activeTab === "lore") return true;   // notes get the tall box, for writing; lore, for reading
   return !!(saoListEdit && (LIST_TAB_KEYS[activeTab] === saoListEdit.key || (activeTab === "quests" && saoListEdit.key === "quests")))
     || (activeTab === "mastery" && Array.isArray(saoMasteryEdit));
 }
@@ -8704,7 +10010,7 @@ function classicEditorOpen() {
 function classicBindEditors() {
   saoBindListEditor();
   saoBindMasteryEditor();
-  document.querySelectorAll(".rpg-c-ed .rpg-sao-mv").forEach((el) => {
+  hudAll(".rpg-c-ed .rpg-sao-mv").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const rows = reorderRows(el.dataset.kind);
@@ -9116,10 +10422,11 @@ const FOG_CSS = `
 .rpg-fog #rpg-fog-dock svg{width:20px; height:20px; overflow:visible; filter:drop-shadow(0 0 3px var(--sg))}
 .rpg-fog #rpg-fog-dock .fog-star{transform-origin:12px 12px}
 .rpg-fog .fog-dock.open #rpg-fog-dock .fog-star{transform:rotate(45deg) scale(.9)}
-.rpg-fog .fog-dock.open #rpg-fog-dock svg{animation:fogDockSpin 14s linear infinite}
+.rpg-fog .fog-dock.open #rpg-fog-dock svg{animation:fogDockSpin 14s linear infinite; will-change:transform}
 .rpg-fog .fog-dock.open.anim #rpg-fog-dock .fog-star{animation:fogDockTurn .35s ease-out both}
 .rpg-fog .fog-dock.anim:not(.open) #rpg-fog-dock .fog-star{animation:fogDockUnturn .3s ease-out both}
 @keyframes fogDockSpin{to{transform:rotate(360deg)}}
+.rpg-fold-copy *{animation:none !important; transition:none !important; will-change:auto !important}
 /* the HUD folded away: a floating round button, its star tinted by the status */
 .rpg-fog-orb .fog-orb{width:44px; height:44px; border-radius:50%; padding:0; cursor:pointer; display:grid; place-items:center;
   touch-action:none; user-select:none; -webkit-tap-highlight-color:transparent;
@@ -9130,7 +10437,7 @@ const FOG_CSS = `
 .rpg-fog-orb .fog-orb{-webkit-touch-callout:none; -webkit-user-select:none}
 .rpg-fog-orb.dragging .fog-orb{cursor:grabbing; transition:none}
 .rpg-fog-orb.locked .fog-orb{touch-action:manipulation}
-.rpg-fog-orb .fog-orb svg{width:26px; height:26px; overflow:visible; animation:fogDockSpin 14s linear infinite;
+.rpg-fog-orb .fog-orb svg{width:26px; height:26px; overflow:visible; animation:fogDockSpin 14s linear infinite; will-change:transform;
   filter:drop-shadow(0 0 3px var(--orb-tint)) drop-shadow(0 0 1px rgba(0,0,0,.8))}
 @media (prefers-reduced-motion: reduce){.rpg-fog-orb .fog-orb svg{animation:none}}
 /* Gray Fog's side-tab form: a silver-edged tab on the right edge with the same star */
@@ -9139,7 +10446,7 @@ const FOG_CSS = `
   background:radial-gradient(circle at 40% 35%, #3c3e48, #18181d 75%); border:1px solid rgba(214,217,226,.8); border-right:0; border-radius:8px 0 0 8px;
   box-shadow:inset 0 0 0 2px rgba(18,18,23,.9), inset 0 0 0 3px rgba(214,217,226,.22), 0 2px 12px rgba(0,0,0,.6), 0 0 12px rgba(200,205,225,.22);
   -webkit-tap-highlight-color:transparent}
-.rpg-fog-tab .fog-tab svg{width:22px; height:22px; overflow:visible; animation:fogDockSpin 14s linear infinite;
+.rpg-fog-tab .fog-tab svg{width:22px; height:22px; overflow:visible; animation:fogDockSpin 14s linear infinite; will-change:transform;
   filter:drop-shadow(0 0 3px var(--orb-tint)) drop-shadow(0 0 1px rgba(0,0,0,.8))}
 .rpg-fog-tab.dragging .fog-tab{cursor:grabbing}
 .rpg-fog-tab.fog-orb-in{animation:fogTabIn ${FOG_ORB_MS}ms cubic-bezier(.3,1.3,.5,1) both}
@@ -9305,8 +10612,31 @@ const cssUrl = (u) => `url("${String(u).replace(/["\\\n\r]/g, (c) => "\\" + c.ch
 function emblemBackground(l, skin) {
   if (l.src === "builtin") return FOG_SIGIL;
   if (l.src === "url") return /^https?:\/\/\S+$/i.test(String(l.url).trim()) ? cssUrl(l.url.trim()) : "";
-  if (l.src === "upload") { const d = emblemUpload(skin, l.id); return d ? cssUrl(d) : ""; }
+  if (l.src === "upload") { const d = emblemUpload(skin, l.id); return d ? emblemBlobCss(d) : ""; }
   return "";
+}
+// An uploaded picture is a data: URL that can run to megabytes. Handing that
+// string to the panel's style on every redraw makes the browser re-read it
+// each time; a blob: URL made once is a short string and decodes once.
+const emblemBlobs = new Map();     // data URL -> css url(blob:...)
+function emblemBlobCss(data) {
+  const had = emblemBlobs.get(data);
+  if (had) return had;
+  let css = "";
+  try {
+    const m = /^data:([^;,]+)?(;base64)?,/.exec(data);
+    if (m && m[2] && typeof Blob === "function" && window.URL?.createObjectURL) {
+      const bin = atob(data.slice(m[0].length));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      css = `url("${URL.createObjectURL(new Blob([bytes], { type: m[1] || "image/png" }))}")`;
+    }
+  } catch {}
+  if (!css) css = cssUrl(data);
+  // a replaced picture's old blob is let go
+  if (emblemBlobs.size >= 12) { const [k, v] = emblemBlobs.entries().next().value; emblemBlobs.delete(k); try { URL.revokeObjectURL(/blob:[^")]+/.exec(v)?.[0]); } catch {} }
+  emblemBlobs.set(data, css);
+  return css;
 }
 const EMBLEM_SHAPES = {
   circle: "circle(50%)", rounded: "inset(0 round 16%)",
@@ -9319,7 +10649,13 @@ function emblemLayersHtml() {
 function applyEmblem(container) {
   if (!container) return;
   const skin = uiSettings.skin, layers = emblemLayers(skin);
-  const W = container.clientWidth || 300;
+  if (!layers.length) return;
+  // The panel's width is known from the settings (min(width, screen - 28) less
+  // its 1px border), so there's no need to make the browser lay the freshly
+  // drawn panel out just to measure it.
+  const W = container.id === "rpg-hud-container" && !emblemEditOpen
+    ? Math.max(1, Math.min(Math.max(220, Number(uiSettings.hudWidth) || 280), (window.innerWidth || 1000) - 28) - 2)
+    : (container.clientWidth || 300);
   container.querySelectorAll(".sys-emblem[data-layer]").forEach((el) => {
     const l = layers[+el.dataset.layer];
     const bg = l ? emblemBackground(l, skin) : "";
@@ -9649,6 +10985,7 @@ const SYS_ICON_PATHS = {
   gear: '<path d="M6.94 3.42L7.08 1.46L8.92 1.46L9.06 3.42L10.49 4.01L11.97 2.73L13.27 4.03L11.99 5.51L12.58 6.94L14.54 7.08L14.54 8.92L12.58 9.06L11.99 10.49L13.27 11.97L11.97 13.27L10.49 11.99L9.06 12.58L8.92 14.54L7.08 14.54L6.94 12.58L5.51 11.99L4.03 13.27L2.73 11.97L4.01 10.49L3.42 9.06L1.46 8.92L1.46 7.08L3.42 6.94L4.01 5.51L2.73 4.03L4.03 2.73L5.51 4.01z" stroke-width="1.3"/><circle cx="8" cy="8" r="2.1"/>',
   log: '<path d="M4.5 2.5h6.5a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H4.5a1.5 1.5 0 0 1-1.5-1.5V4a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M5.8 6h4.4M5.8 8.5h4.4M5.8 11h2.6"/>',
   help: '<circle cx="8" cy="8" r="6"/><path d="M6.3 6.2a1.8 1.8 0 1 1 2.5 1.7c-.5.2-.8.6-.8 1.1v.4M8 11.6v.1"/>',
+  report: '<path d="M5.6 2.6h4.8v2H5.6z"/><path d="M5.4 3.6H4a1 1 0 0 0-1 1v8.4a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V4.6a1 1 0 0 0-1-1h-1.4"/><path d="M5.6 8h4.8M5.6 10.6h3"/>',
   pencil: '<path d="M10.8 2.7l2.5 2.5-7.6 7.6-3.2.7.7-3.2z"/><path d="M9.3 4.2l2.5 2.5"/>',
   trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9"/>',
   sweep: '<path d="M11 2L8 8"/><path d="M5 8.5h5.5l1 5.5H4z"/><path d="M6.8 11v3M8.7 11v3"/>',
@@ -10235,7 +11572,16 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-15.4", items: [
+  { build: "2026-11-28.11", items: [
+    "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
+    "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
+    "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
+    "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
+    "Faster, most of all in long chats and on phones and tablets: the HUD no longer re-styles the whole page (chat included) every time it redraws, a new reply is read and drawn once instead of several times, background pictures are handed to the browser once instead of on every redraw, the Log only works out the turns it shows, and SAO's bars are measured once per redraw. Nothing looks different.",
+    "New option, Lore & Notes only (top of Settings): turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs, for bots that aren't RPGs. Turn it off to get everything back.",
+  ] },
+  { build: "2026-11-15.8", items: [
+    "New option, Show status in the top-left corner (Classic, System, Gray Fog; off by default): your current statuses, buffs, debuffs and timers as small icons styled to the skin, like the SAO overlay's status tiles. Tap them to show names and time left. Another option keeps them showing while the HUD is minimized.",
     "More item icons: hats, glasses, ties, gloves, gauntlets (armoured, with a plated cuff), bras, panties, boxers, charms and talismans, rocks and ores, and ingots or metal bars. The snowflake and gem icons are redrawn.",
     "The tab row centres itself when the panel is wide enough not to scroll. Dragging the width snaps to the size where all the tabs fit exactly, and Settings has a Fit width to tabs button.",
     "New ticket icon (tickets, vouchers, coupons, passes, stubs); the axe, hammer and staff/wand icons are redrawn.",
@@ -10500,17 +11846,15 @@ function classicLogHtml() {
   const dot = { good: "#66bb6a", bad: "#ef5350", neutral: "#888" };
   const locks = newestTurnLocks(ctx).set;
   const html = turns.slice(0, saoLogShown).map((t, ti) => `
-    <div style="padding:4px 0 5px; border-bottom:1px solid #333;">
-      <div class="rpg-c-turnhead" data-mes="${t.idx}" title="Jump to this message"
-           style="display:flex; justify-content:space-between; gap:8px; cursor:pointer; margin-bottom:2px;">
+    <div class="rpg-cl-turn">
+      <div class="rpg-c-turnhead" data-mes="${t.idx}" title="Jump to this message">
         <b>Turn ${t.n}</b>
-        <span style="color:#999; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0;">
-          ${escHtml(t.when)}${t.where ? " \u00B7 " + escHtml(t.where) : ""}</span>
+        <span class="rpg-cl-when">${escHtml(t.when)}${t.where ? " \u00B7 " + escHtml(t.where) : ""}</span>
       </div>
       ${t.changes.length ? t.changes.map((c, ci) => `
-        <div style="display:flex; align-items:flex-start; gap:5px; padding:1px 0;">
-          <span style="flex:1; min-width:0; overflow-wrap:anywhere;"><span style="color:${dot[c.tone] || dot.neutral}; font-weight:bold; margin-right:4px;">\u2022</span>${c.diff
-            ? `~ ${escHtml(c.diff.label)}: <b>${escHtml(c.diff.name)}</b><br><span style="color:#aaa;">${wordDiffHtml(c.diff.before, c.diff.after, "toast")}</span>`
+        <div class="rpg-cl-row">
+          <span class="rpg-cl-txt"><span class="rpg-cl-dot ${dot[c.tone] ? c.tone : ""}">\u2022</span>${c.diff
+            ? `~ ${escHtml(c.diff.label)}: <b>${escHtml(c.diff.name)}</b><br><span class="rpg-cl-sub">${wordDiffHtml(c.diff.before, c.diff.after, "toast")}</span>`
             : escHtml(c.text)}</span>
           ${ti === 0 && c.u
             ? `<button class="rpg-c-lock" data-lid="${escAttr(lockId(c.u))}" title="${locks.has(lockId(c.u)) ? "Locked: kept by Undo last turn. Tap to unlock." : "Lock: keep this when undoing the whole turn"}"
@@ -10521,7 +11865,7 @@ function classicLogHtml() {
                  style="flex:0 0 auto; padding:0 4px; font-size:0.85em; cursor:pointer; background:none; color:#aaa; border:1px solid #555; border-radius:2px;">\u21B6</button>`
             : ""}
         </div>`).join("")
-        : `<div style="opacity:0.5; font-style:italic;">No changes.</div>`}
+        : `<div class="rpg-cl-none">No changes.</div>`}
     </div>`).join("");
 
   const more = turns.length > saoLogShown
@@ -10535,13 +11879,13 @@ function classicBindLog() {
   one("rpg-c-undo", saoUndoLastTurn);
   one("rpg-c-redo", saoRedoLastTurn);
   one("rpg-c-log-more", () => { saoLogShown += 20; renderRPG(); });
-  document.querySelectorAll(".rpg-c-lock").forEach((el) => {
+  hudAll(".rpg-c-lock").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); toggleLock(el.dataset.lid); };
   });
-  document.querySelectorAll(".rpg-c-revert").forEach((el) => {
+  hudAll(".rpg-c-revert").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); saoUndoChange(parseInt(el.dataset.ci, 10), el.dataset.text); };
   });
-  document.querySelectorAll(".rpg-c-turnhead").forEach((el) => {
+  hudAll(".rpg-c-turnhead").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const mes = document.querySelector(`#chat .mes[mesid="${el.dataset.mes}"]`);
@@ -10549,7 +11893,7 @@ function classicBindLog() {
       else if (window.toastr) hudToast.info("That message isn't loaded in the chat view.");
     };
   });
-  document.querySelectorAll(".rpg-c-tuse").forEach((el) => {
+  hudAll(".rpg-c-tuse").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); spendTimerCharge(el.dataset.key); };
   });
 }
@@ -10660,9 +12004,9 @@ function measureLayoutReport() {
     `build ${HUD_BUILD} | style ${uiSettings.saoBarStyle} | bar size ${uiSettings.saoUiScale ?? 100}% | font ${uiSettings.saoFont} | backing ${!!uiSettings.saoTextBacking}`,
     `screen ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x | ${navigator.userAgent}`,
   ];
-  const v = document.querySelector(".rpg-sao-vitals");
+  const v = hudOne(".rpg-sao-vitals");
   lines.push(`vitals: ${box(v)} | ${cs(v, "width", "max-width", "zoom", "transform")}`);
-  [...document.querySelectorAll(".rpg-blk-row")].slice(0, 4).forEach((row, i) => {
+  [...hudAll(".rpg-blk-row")].slice(0, 4).forEach((row, i) => {
     const name = row.querySelector(".rpg-blk-name")?.textContent || "?";
     const tile = row.querySelector(".rpg-blk-tile"), bars = row.querySelector(".rpg-blk-bars"),
           hp = row.querySelector(".rpg-sao-bar.blkhp"), line = row.querySelector(".rpg-blk-line"),
@@ -10677,7 +12021,7 @@ function measureLayoutReport() {
     lines.push(`  svg:   ${box(svg)}`);
     if (group) lines.push(`  group: ${box(group)} | ${cs(group, "padding-left", "margin-left", "opacity", "display")}`);
   });
-  if (!document.querySelector(".rpg-blk-row")) lines.push("", "No ALfheim (New) rows on screen. Switch Bar style to ALfheim (New) and make sure a party member or NPC is showing.");
+  if (!hudOne(".rpg-blk-row")) lines.push("", "No ALfheim (New) rows on screen. Switch Bar style to ALfheim (New) and make sure a party member or NPC is showing.");
   layoutReportText = lines.join("\n");
 }
 
@@ -10782,45 +12126,47 @@ function saoSettingsHtml() {
     `<div class="rpg-sao-mrow toggle"><span>${label}</span>
       <button class="rpg-sao-switch${on ? " on" : ""}" id="${id}" aria-label="${escAttr(label)}"></button></div>`;
 
-  return row("rpg-sao-edit", "&#9998;", "Edit state")
-    + row("rpg-sao-remove", "&#10007;", "Remove character")
-    + row("rpg-sao-clear-npcs", "&#9634;", "Clear NPCs")
-    + row("rpg-sao-clear-enemies", "&#9634;", "Clear enemies")
-    + row("rpg-sao-clear-party", "&#9634;", "Clear party")
-    + row("rpg-sao-rescan", "&#8635;", "Rescan now")
-    + row("rpg-sao-diagnose", "!", "Parse diagnostics")
+  const rp = (html) => (uiSettings.loreOnly ? "" : html);   // RPG-only rows, hidden in Lore & Notes only
+  return toggle("rpg-sao-sw-loreonly", "Lore & Notes only", !!uiSettings.loreOnly)
+    + rp(row("rpg-sao-edit", "&#9998;", "Edit state"))
+    + rp(row("rpg-sao-remove", "&#10007;", "Remove character"))
+    + rp(row("rpg-sao-clear-npcs", "&#9634;", "Clear NPCs"))
+    + rp(row("rpg-sao-clear-enemies", "&#9634;", "Clear enemies"))
+    + rp(row("rpg-sao-clear-party", "&#9634;", "Clear party"))
+    + rp(row("rpg-sao-rescan", "&#8635;", "Rescan now"))
+    + rp(row("rpg-sao-diagnose", "!", "Parse diagnostics"))
     + row("rpg-sao-help", "?", saoHelpOpen === true ? "Hide help" : "What these do")
     + row("rpg-sao-whatsnew", "\u2726", saoHelpOpen === "log" ? "Hide what's new" : `What's new${changelogUnseen() ? " \u2022" : ""}`)
     + row("rpg-sao-move", "\u2725", "Move HUD pieces")
     + row("rpg-sao-transfer", "\u21C4", "Transfer settings")
     + row("rpg-sao-reset", "\u21BA", "Reset settings")
     + row("rpg-sao-layoutrep", "\u2316", saoHelpOpen === "layout" ? "Hide layout report" : "Layout report")
-    + row("rpg-sao-insert", "&#8595;", "Insert state")
-    + row("rpg-sao-remind", "&#9993;", "Remind state")
-    + toggle("rpg-sao-sw-alerts", "Change alerts", !!uiSettings.changeAlerts)
-    + toggle("rpg-sao-sw-ignorecounts", "Ignore amount changes", uiSettings.ignoreCountChanges !== false)
+    + rp(row("rpg-sao-insert", "&#8595;", "Insert state"))
+    + rp(row("rpg-sao-remind", "&#9993;", "Remind state"))
+    + rp(toggle("rpg-sao-sw-alerts", "Change alerts", !!uiSettings.changeAlerts))
+    + rp(toggle("rpg-sao-sw-ignorecounts", "Ignore amount changes", uiSettings.ignoreCountChanges !== false))
     + `<div class="rpg-sao-mrow toggle"><span title="How long the HUD's pop-up messages stay, in seconds. 0 keeps them until you tap them.">Toast seconds</span>
         <input id="rpg-sao-toastsecs" type="number" min="0" max="120" step="1" value="${Math.max(0, Math.min(120, Number(uiSettings.toastSeconds ?? 8)))}"></div>`
-    + toggle("rpg-sao-sw-inject", "Auto-inject", !!autoInjectState)
-    + toggle("rpg-sao-sw-ooc", "Note edits for AI", uiSettings.oocEditNotes !== false)
-    + toggle("rpg-sao-sw-restore", "Restore lost descriptions", !!uiSettings.restoreLostDesc)
-    + toggle("rpg-sao-sw-addwd", "Add weekdays", uiSettings.addWeekdays !== false)
-    + toggle("rpg-sao-sw-weekday", "Fix weekdays", uiSettings.fixWeekdays !== false)
-    + `<div class="rpg-sao-mrow toggle"><span title="How times are shown. 12- and 24-hour times in the story are both understood either way.">Clock</span>
-        <select id="rpg-sao-clockfmt">${clockFormatOptions()}</select></div>`
-    + `<div class="rpg-sao-mrow toggle"><span title="Editing Items, Skills, Passives or meters also rewrites this many earlier replies">Edits rewrite past replies</span>
-        <input id="rpg-sao-edithist" type="number" min="0" max="20" step="1" value="${Math.max(0, Math.min(20, parseInt(uiSettings.listEditHistory, 10) || 0))}"></div>`
-    + toggle("rpg-sao-sw-bars", "Keep bars when minimised", !!uiSettings.barsOnMin)
+    + rp(toggle("rpg-sao-sw-inject", "Auto-inject", !!autoInjectState))
+    + rp(toggle("rpg-sao-sw-ooc", "Note edits for AI", uiSettings.oocEditNotes !== false))
+    + rp(toggle("rpg-sao-sw-restore", "Restore lost descriptions", !!uiSettings.restoreLostDesc))
+    + rp(toggle("rpg-sao-sw-addwd", "Add weekdays", uiSettings.addWeekdays !== false))
+    + rp(toggle("rpg-sao-sw-weekday", "Fix weekdays", uiSettings.fixWeekdays !== false))
+    + rp(`<div class="rpg-sao-mrow toggle"><span title="How times are shown. 12- and 24-hour times in the story are both understood either way.">Clock</span>
+        <select id="rpg-sao-clockfmt">${clockFormatOptions()}</select></div>`)
+    + rp(`<div class="rpg-sao-mrow toggle"><span title="Editing Items, Skills, Passives or meters also rewrites this many earlier replies">Edits rewrite past replies</span>
+        <input id="rpg-sao-edithist" type="number" min="0" max="20" step="1" value="${Math.max(0, Math.min(20, parseInt(uiSettings.listEditHistory, 10) || 0))}"></div>`)
+    + rp(toggle("rpg-sao-sw-bars", "Keep bars when minimised", !!uiSettings.barsOnMin))
     + toggle("rpg-sao-sw-shadow", "Text shadow", !!uiSettings.saoTextShadow)
     + toggle("rpg-sao-sw-backing", "Text backing", !!uiSettings.saoTextBacking)
     + toggle("rpg-sao-sw-anim", "Animations", uiSettings.saoAnimate !== false)
-    + toggle("rpg-sao-sw-autobond", "Auto-add bonds", !!uiSettings.autoAddBonds)
-    + toggle("rpg-sao-sw-blockbond", "Block removed bonds", uiSettings.blockRemovedBonds !== false)
-    + (bondBlocklist.size
+    + rp(toggle("rpg-sao-sw-autobond", "Auto-add bonds", !!uiSettings.autoAddBonds))
+    + rp(toggle("rpg-sao-sw-blockbond", "Block removed bonds", uiSettings.blockRemovedBonds !== false))
+    + (bondBlocklist.size && !uiSettings.loreOnly
         ? row("rpg-sao-unblock", "&#8635;", `Unblock all ${bondBlocklist.size} bond${bondBlocklist.size === 1 ? "" : "s"}`)
           + (() => { const n = blockedBondsInHistory(); return n ? row("rpg-sao-blocked-scrub", "&#10007;", `Remove them from ${n} earlier repl${n === 1 ? "y" : "ies"}`) : ""; })()
           + row("rpg-sao-blocked-toggle", blockedBondsOpen ? "&#9662;" : "&#9656;", blockedBondsOpen ? "Hide blocked names" : "Show blocked names") : "")
-    + (!bondBlocklist.size || !blockedBondsOpen ? "" : (() => {
+    + (!bondBlocklist.size || !blockedBondsOpen || uiSettings.loreOnly ? "" : (() => {
         const rows = blockedBondsShown();
         return (bondBlocklist.size >= BLOCKED_SEARCH_AT
             ? `<div class="rpg-sao-mrow toggle"><input type="search" id="rpg-sao-blocked-search" placeholder="Search names" value="${escAttr(blockedBondsQuery)}" style="width:100%"></div>` : "")
@@ -10887,6 +12233,7 @@ const SAO_TABS = [
   { id: "bonds", label: "Bonds", icon: `<svg viewBox="0 0 24 24"><circle cx="8.1" cy="7.8" r="3.5"/><path d="M1.5 20.6c0-3.8 2.9-6.2 6.6-6.2s6.6 2.4 6.6 6.2z"/><circle cx="17.7" cy="9.4" r="2.6"/><path d="M12.8 20.6c0-2.8 2.2-4.6 4.9-4.6s4.9 1.8 4.9 4.6z"/></svg>` },
   { id: "quests", label: "Quests", icon: `<svg viewBox="0 0 24 24"><defs><mask id="rpgSaoMsg"><rect width="24" height="24" fill="#fff"/><rect x="0.2" y="7.1" width="16.6" height="11.3" rx="3" fill="#000"/><path d="M3.6 15.6h6v6.6l-6-3.4z" fill="#000"/></mask></defs><g mask="url(#rpgSaoMsg)"><rect x="8.4" y="2.4" width="14.4" height="10.2" rx="2.4"/><path d="M17.4 10.4h4.4v5.9l-4.4-2.9z"/></g><rect x="1.6" y="8.5" width="13.8" height="8.5" rx="2.2"/><path d="M5 15.1h4.6v5.5L5 17.8z"/></svg>` },
   { id: "place", label: "Location", icon: `<svg viewBox="0 0 24 24"><path d="M12 1.4c-3.7 0-6.7 2.9-6.7 6.6 0 4.8 6.7 11.5 6.7 11.5s6.7-6.7 6.7-11.5c0-3.7-3-6.6-6.7-6.6zm0 9.1a2.5 2.5 0 110-5 2.5 2.5 0 010 5z"/><rect x="3.6" y="20.8" width="16.8" height="1.7" rx="0.85"/></svg>` },
+  { id: "lore", label: "Lore", icon: `<svg viewBox="0 0 24 24"><path d="M4.5 4.6c0-1.2 1-2.1 2.1-2.1h12.9v15.6H6.8c-.8 0-1.3.5-1.3 1.1s.5 1.1 1.3 1.1h12.7v1.6H6.6c-1.2 0-2.1-.9-2.1-2.1z"/><rect x="8.4" y="6.3" width="7.6" height="1.5" rx=".75" fill="#000" fill-opacity=".35"/><rect x="8.4" y="9.5" width="5.4" height="1.5" rx=".75" fill="#000" fill-opacity=".35"/></svg>` },
   { id: "notes", label: "Notes", icon: `<svg viewBox="0 0 24 24"><path d="M5.5 2.5h9l4.5 4.5v14.5h-13.5z"/><path d="M14.5 2.5V7H19" fill="none" stroke="#000" stroke-opacity=".35" stroke-width="1.2"/><rect x="8" y="10.4" width="8" height="1.5" rx=".75" fill="#000" fill-opacity=".35"/><rect x="8" y="13.6" width="8" height="1.5" rx=".75" fill="#000" fill-opacity=".35"/><rect x="8" y="16.8" width="5" height="1.5" rx=".75" fill="#000" fill-opacity=".35"/></svg>` },
   { id: "gear", label: "Settings", icon: SAO_COG },
 ];
@@ -10903,6 +12250,7 @@ function saoIndicatorClass(status) {
 
 // ---- the skin -----------------------------------------------------------
 function renderSaoSkin() {
+  try { skinCss("sao"); } catch {}
   let container = document.getElementById("rpg-hud-container");
   if (!container) {
     container = document.createElement("div");
@@ -10912,8 +12260,10 @@ function renderSaoSkin() {
 
   saoEnsureWebFont();
 
-  let latest = { status: "nochat", label: "", detail: "" };
-  try { latest = updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {}
+  const LO = !!uiSettings.loreOnly;
+  if (LO && saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null;
+  let latest = { status: "nochat", label: LO ? "Lore & Notes" : "", detail: "" };
+  if (!LO) { try { latest = updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {} }
 
   container.style.cssText = `position:fixed; top:0; left:0; right:0; bottom:auto;
     height:100vh; height:100svh; z-index:9999; pointer-events:none;
@@ -11061,10 +12411,10 @@ function renderSaoSkin() {
 
     // --- orbs ---
     const orbs = `<div class="rpg-sao-col"><div class="rpg-sao-colinner" data-drag="col" data-drag-box="col">` +
-      (saoMin ? "" : SAO_TABS.map((t, i) =>
+      (saoMin ? "" : saoTabsShown().map((t, i) =>
         `<button class="rpg-sao-orb${saoPanel === t.id ? " on" : ""}" data-tab="${t.id}"
           style="animation-delay:${i * 45}ms" title="${escAttr(t.label)}">${t.icon}</button>`
-      ).join("") + `<div class="rpg-sao-rule" style="animation-delay:${SAO_TABS.length * 45}ms"></div>`) +
+      ).join("") + `<div class="rpg-sao-rule" style="animation-delay:${saoTabsShown().length * 45}ms"></div>`) +
       (latest.status === "invalid"
         ? `<button class="rpg-sao-orb diag" id="rpg-sao-diag" title="Show the parse error">!</button>` : "") +
       `<button class="rpg-sao-orb min" id="rpg-sao-min" title="${escAttr(latest.label || "Toggle HUD")}">
@@ -11083,6 +12433,7 @@ function renderSaoSkin() {
                   : saoPanel === "quests" ? saoQuestsPanel()
                   : saoPanel === "error" ? saoErrorPanel()
                   : saoPanel === "notes" ? { title: "Notes", body: notesHtml() }
+                  : saoPanel === "lore" ? { title: "Lore", body: loreHtml() }
                   : saoPlacePanel();
       panelHtml = `<div class="rpg-sao-panelwrap"><div class="rpg-sao-panel">
         <h2>${escHtml(built.title)}</h2>
@@ -11095,7 +12446,7 @@ function renderSaoSkin() {
 
     // --- clock ---
     const t = rpgState.world_time || {};
-    const clockHtml = saoMin ? "" : `<div class="rpg-sao-clockwrap" data-drag="clock">
+    const clockHtml = saoMin || LO ? "" : `<div class="rpg-sao-clockwrap" data-drag="clock">
       ${saoTimersOpen ? `<div class="rpg-sao-timers" data-scroll-key="timers">${saoTimersHtml()}</div>` : ""}
       <button class="rpg-sao-clock" id="rpg-sao-clock">
         <span class="rpg-sao-dot ${saoIndicatorClass(latest.status)}"></span>
@@ -11106,6 +12457,7 @@ function renderSaoSkin() {
         </span></button></div>`;
 
     if (vitals) vitals += foesHtml + `</div>`;
+    if (LO) vitals = "";
     const layoutBar = saoLayoutMode
       ? `<div id="rpg-sao-layout-bar">Drag any outlined piece
           <button class="ghost${uiSettings.saoSnap !== false ? " on" : ""}" id="rpg-sao-layout-snap"
@@ -11115,7 +12467,7 @@ function renderSaoSkin() {
       : "";
 
     saoSaveScroll(container);
-    container.innerHTML = SAO_CSS + vitals + orbs + panelHtml + menuHtml + clockHtml + layoutBar;
+    container.innerHTML = vitals + orbs + panelHtml + menuHtml + clockHtml + layoutBar;
     saoRestoreScroll(container);
 
     saoFitName();          // may change the bar width, so run it first
@@ -11143,7 +12495,7 @@ function renderSaoSkin() {
 }
 
 function saoBind() {
-  const on = (sel, fn) => document.querySelectorAll(sel).forEach((el) => {
+  const on = (sel, fn) => hudAll(sel).forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); fn(el, e); };
   });
 
@@ -11211,6 +12563,7 @@ function saoBind() {
   });
 
   if (saoPanel === "notes") bindNotes(document.getElementById("rpg-hud-container"));
+  if (saoPanel === "lore") bindLore(document.getElementById("rpg-hud-container"));
   const clock = document.getElementById("rpg-sao-clock");
   if (clock) clock.onclick = (e) => { e.stopPropagation(); saoTimersOpen = !saoTimersOpen; renderRPG(); };
 
@@ -11295,7 +12648,7 @@ function saoBind() {
   const tilePick = document.getElementById("rpg-sao-tilecolor");
   if (tilePick) {
     const key = tilePick.dataset.key;
-    const tiles = () => document.querySelectorAll(`.rpg-blk-tile[data-tkey="${CSS.escape(key)}"]`);
+    const tiles = () => hudAll(`.rpg-blk-tile[data-tkey="${CSS.escape(key)}"]`);
     tilePick.onclick = (e) => e.stopPropagation();
     // while choosing: recolour the tile in place, no redraw, so the picker stays open
     tilePick.oninput = () => tiles().forEach((t) => { t.style.backgroundColor = tilePick.value; });
@@ -11339,6 +12692,7 @@ function saoBind() {
   // the embedded error panel closes itself via isErrorOpen, which this skin
   // doesn't use — its visibility is saoPanel, so close that instead
   bind("rpg-error-close", () => { isErrorOpen = false; saoPanel = null; renderRPG(); });
+  bind("rpg-sao-sw-loreonly", () => setLoreOnly(!uiSettings.loreOnly));
   bind("rpg-sao-edit", openEditorFromSettings);
   bind("rpg-sao-remove", removeActiveCharacter);
   bind("rpg-sao-clear-npcs", (e) => clearArray("npc", e));
@@ -11405,7 +12759,7 @@ function saoBind() {
     if (window.toastr) hudToast.info("Bond blocklist cleared for this chat.");
     checkMessage();
   });
-  document.querySelectorAll(".rpg-sao-unblock-one").forEach((el) => {
+  hudAll(".rpg-sao-unblock-one").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const one = blockedBondList().find((b) => b.key === el.dataset.key);
@@ -12220,6 +13574,9 @@ button.rpg-sao-who-name{cursor:pointer; text-decoration:underline; text-decorati
 #rpg-sao-layout-bar button.ghost{background:transparent; color:#cfcbc2; border:1px solid #4a4d55}
 #rpg-sao-layout-bar button.ghost.on{color:#f2c141; border-color:#f2c141}
 
+/* Touch screens redo a backdrop blur on every frame the chat scrolls under it;
+   at 1-2px it's barely visible, so phones and tablets go without */
+@media (hover: none){ #rpg-hud-container [class*="rpg-sao"], #rpg-hud-container.rpg-sao-bk .rpg-sao-group{backdrop-filter:none !important; -webkit-backdrop-filter:none !important} }
 @keyframes rpgSaoFadeIn{ from{opacity:0} to{opacity:1} }
 @keyframes rpgSaoRise{ from{opacity:0; transform:translateY(8px)} to{opacity:1; transform:none} }
 @keyframes rpgSaoDotIn{
@@ -12791,13 +14148,30 @@ function parsePipeFormat(text) {
   return newState;
 }
 
-const checkMessage = async (manual = false) => {
+// What the last automatic scan saw. SillyTavern fires several events per reply
+// and the chat observer fires again after streaming ends; when nothing changed
+// since the last scan, the repeat is skipped instead of parsing and redrawing.
+let scanSeen = "";
+function scanSignature(context, chat) {
+  const last = chat[chat.length - 1];
+  return `${currentChatKey(context)}|${chat.length}|${last?.swipe_id ?? ""}|${last?.is_user ? 1 : 0}|${String(last?.mes ?? "").length}|${scanEpoch}|${uiSettings.loreOnly ? 1 : 0}`;
+}
+let scanSeenMes = null;
+const checkMessage = async (manual = false, auto = false) => {
   if (bondsEditMode || timersEditMode) return;
   if (manual) console.log("RPG HUD: Manual Scan...");
 
   const context = SillyTavern.getContext();
   const chat = context?.chat;
   if (!Array.isArray(chat) || chat.length === 0) return;
+  if (auto && !manual) {
+    const sig = scanSignature(context, chat);
+    const mes = chat[chat.length - 1]?.mes;
+    if (sig === scanSeen && mes === scanSeenMes) return;          // nothing new since the last scan
+    scanSeen = sig; scanSeenMes = mes;
+  } else {
+    scanSeen = ""; scanSeenMes = null;
+  }
   const chatKey = currentChatKey(context);
   if (chatKey !== lastChatKey) {
     lastChatKey = chatKey;
@@ -12806,12 +14180,14 @@ const checkMessage = async (manual = false) => {
     timerMemory = [];
     historyMemoryKey = null;
     loadBondBlocklist(chatKey);       // also loads who auto-add has added in this chat
+    warmTurnCache(chat);              // read older replies' blocks in spare moments, so the Log opens fast
   }
-  renderRPG();
+  if (uiSettings.loreOnly) { renderRPG(); return; }   // Lore & Notes only: replies aren't read for a state block
 
   const rawBlock = findLatestRpgBlock(chat);
   if (!rawBlock) {
     if (manual) console.warn("RPG HUD: no <rpg_state> block found in recent messages");
+    renderRPG();
     return;
   }
 
@@ -12842,6 +14218,7 @@ const checkMessage = async (manual = false) => {
 
   console.error("RPG HUD Parse Error:", err);
   if (manual && window.toastr) hudToast.error("Pipe Parser failed to read the block.");
+  try { renderRPG(); } catch {}
 }
 };
 
@@ -12855,7 +14232,7 @@ const setupObserver = () => {
   const observer = new MutationObserver(() => {
     if (scanTimer) clearTimeout(scanTimer);
     scanTimer = setTimeout(() => {
-      checkMessage();
+      checkMessage(false, true);
     }, 1200);
   });
   observer.observe(chatContainer, { childList: true, subtree: true });
@@ -12865,7 +14242,7 @@ import { eventSource, event_types } from '../../../../script.js';
 
 // --- PROMPT INJECTION (Toggleable Interceptor) ---
 eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, (payload) => {
-    if (!autoInjectState || !rpgState || Object.keys(rpgState).length === 0) return;
+    if (uiSettings.loreOnly || !autoInjectState || !rpgState || Object.keys(rpgState).length === 0) return;
 
     const pipeString = buildPipeString(rpgState);
 
@@ -12901,8 +14278,8 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
     }
     // small delay: some events fire before chat[] is updated
     setTimeout(() => {
-      if (name === "MESSAGE_RECEIVED") { try { if (scrubBlockedFromLatest()) invalidateHistoryMemory(); } catch {} }
-      checkMessage();
+      if (name === "MESSAGE_RECEIVED" && !uiSettings.loreOnly) { try { if (scrubBlockedFromLatest()) invalidateHistoryMemory(); } catch {} }
+      checkMessage(false, true);
     }, 150);
   });
 });
@@ -12911,6 +14288,18 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
 if (event_types?.CHAT_CHANGED) {
   eventSource.on(event_types.CHAT_CHANGED, () => { replyReceivedAt = 0; notagWatch = null; });
 }
+
+// SillyTavern closes any open drawer (the lorebook editor, the character list,
+// settings) when you press anywhere outside it. Presses on the HUD stop here,
+// so using the HUD (minimizing, the Lore tab, Open in lorebook) leaves them open.
+const HUD_ROOTS = "#rpg-hud-container, #rpg-lore-full, #rpg-transfer, #rpg-status-corner";
+function keepDrawersOpen() {
+  if (!document.body) { document.addEventListener("DOMContentLoaded", keepDrawersOpen, { once: true }); return; }
+  ["mousedown", "touchstart"].forEach((type) => document.body.addEventListener(type, (e) => {
+    if (e.target?.closest?.(HUD_ROOTS)) e.stopPropagation();
+  }, { passive: true }));
+}
+keepDrawersOpen();
 
 // --- 8. BOOT ---
 jQuery(() => {
