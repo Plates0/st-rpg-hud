@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.12";
+const HUD_BUILD = "2026-11-28.13";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7952,7 +7952,11 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
   // the text of an entry from an earlier step.
   entries.forEach((e) => {
     const r = out.get(loreId(e));
-    if (!e.selective || !Array.isArray(e.keysecondary) || !["chat", "rec", "card"].includes(r.how)) return;
+    if (!Array.isArray(e.keysecondary) || !e.keysecondary.some((k) => String(k ?? "").trim())) return;
+    // SillyTavern only reads secondary keywords when the entry is "selective";
+    // an entry saved with that off (older or imported books) ignores them
+    if (!e.selective) { r.secOff = true; return; }
+    if (!["chat", "rec", "card"].includes(r.how)) { r.secNote = `not checked: it got in as ${(LORE_HOW[r.how] || LORE_HOW.ext).tag}`; return; }
     try { Object.assign(r, loreSecInfo(e, r, entries.filter((s) => loreId(s) !== r.id && !s.preventRecursion
       && (out.get(loreId(s)).loop ?? 1) < (r.loop ?? (r.how === "rec" ? 2 : 1))), text, gDepth)); } catch {}
   });
@@ -8099,6 +8103,12 @@ function loreReportText(rec, onlyId = null) {
     const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${sec2}` : r.how === "chat" ? `"${r.key}" in the chat${sec2}`
       : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
     L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
+    if (r.sec?.length) {
+      const st = r.secOff ? "not used (selective is off)" : r.secNote ? r.secNote : r.secLogic
+        ? `${r.secLogic}: ${(r.secHits || []).map((h) => `"${h.k}" in ${h.at}`).join(", ") || (r.secMiss?.length ? `missing ${r.secMiss.map((k) => `"${k}"`).join(", ")}` : "none found")}`
+        : "no details (recorded by an older build)";
+      L.push(`   secondary [${r.sec.join(", ")}]: ${st}`);
+    }
     if (r.diag) {
       L.push(...loreDiagLines(r.diag));
       if (r.loop > 1) {
@@ -8326,6 +8336,8 @@ function loreRow(r, byId, kids, depth, bookColor = null) {
       ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
       ${alsoFrom}${set_}
       ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
+      ${r.secOff ? `<div class="m">Secondary keywords: not used. This entry is saved with "selective" off, so SillyTavern ignores them and the main keyword alone was enough.</div>` : ""}
+      ${r.secNote ? `<div class="m">Secondary keywords: ${escHtml(r.secNote)}</div>` : ""}
       ${r.secLogic ? `<div class="m">Secondary (${escHtml(r.secLogic)}): ${escHtml(
         r.secLogic === "AND ANY" || r.secLogic === "AND ALL"
           ? ((r.secHits || []).map((h) => `"${h.k}" in ${h.at}`).join(", ") || "none found")
@@ -11603,7 +11615,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.12", items: [
+  { build: "2026-11-28.13", items: [
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
