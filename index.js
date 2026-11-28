@@ -182,6 +182,13 @@ function escHtml(s) {
 function escAttr(s) {
   return escHtml(s).replace(/\r/g, "").replace(/\n/g, "&#10;");
 }
+// Look things up inside the HUD rather than across the whole page: SillyTavern's
+// chat can be tens of thousands of elements, and every redraw looks up dozens
+// of the HUD's own pieces. (Anything of the HUD's that lives outside the panel
+// is looked up by id, or from its own root.)
+const hudRoot = () => document.getElementById("rpg-hud-container") || document;
+const hudAll = (sel) => hudRoot().querySelectorAll(sel);
+const hudOne = (sel) => hudRoot().querySelector(sel);
 function escTextarea(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -472,7 +479,7 @@ function bindBlockedSearch(inputId, rowSel, emptyId, showAs = "") {
     blockedBondsQuery = el.value;
     const q = el.value.trim().toLowerCase();
     let shown = 0;
-    document.querySelectorAll(rowSel).forEach((r) => {
+    hudAll(rowSel).forEach((r) => {
       const hit = !q || String(r.dataset.name || "").toLowerCase().includes(q);
       r.style.display = hit ? showAs : "none";
       if (hit) shown++;
@@ -502,6 +509,8 @@ let fogDockOpen = false;     // Gray Fog: the centred menu button's buttons are 
 let fogDockAnim = false;     // play the fan-out once, on the render right after a toggle
 let fogDockOpenedAt = 0;     // keeps the star's slow spin continuous across re-renders
 let scanTimer = null;
+let scanEpoch = 0;                 // bumped by anything that changes how a block reads (settings, edits to older messages)
+function bumpScanEpoch() { scanEpoch++; }
 let charIndex = 0;
 let tabStripScrollLeft = 0; 
 let isSettingsOpen = false;
@@ -522,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.4";
+const HUD_BUILD = "2026-11-28.5";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -618,6 +627,7 @@ function resetUiSettings(e) {
 }
 
 function saveUiSettings() {
+  try { bumpScanEpoch(); } catch {}
   try {
     localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify(uiSettings));
   } catch {}
@@ -782,10 +792,10 @@ function wordDiffHtml(a, b, style) {
   const ops = wordDiff(a, b);
   if (!ops) return `${escHtml(b)}`;
   const del = style === "toast"
-    ? (w) => `<span style="text-decoration:line-through; color:#ffd6cf; background:rgba(0,0,0,.18); padding:0 2px; border-radius:2px;">${escHtml(w)}</span>`
+    ? (w) => `<span class="rpg-wdt-del">${escHtml(w)}</span>`
     : (w) => `<del class="rpg-wd-del">${escHtml(w)}</del>`;
   const ins = style === "toast"
-    ? (w) => `<b style="color:#e4ffd9; background:rgba(255,255,255,.14); padding:0 2px; border-radius:2px;">${escHtml(w)}</b>`
+    ? (w) => `<b class="rpg-wdt-ins">${escHtml(w)}</b>`
     : (w) => `<ins class="rpg-wd-ins">${escHtml(w)}</ins>`;
 
   const CTX = 3;
@@ -1678,16 +1688,29 @@ function parseBondValue(v) {
 }
 
 // --- BOND LEDGER ---
+// Names repeat endlessly (every bond in every reply of a long chat), so the
+// cleaned forms are remembered rather than worked out again each time.
+const bondNameMemo = new Map();
 function bondBaseName(n) {
-  return String(n ?? "")
+  const raw = String(n ?? "");
+  let v = bondNameMemo.get(raw);
+  if (v !== undefined) return v;
+  v = raw
     .replace(/[\(\[\{].*$/, " ")      // "Alice (Battle Form)" -> "Alice"
     .replace(/\s*[-–—:]\s.*$/, " ")   // "Alice - Awakened"    -> "Alice"
     .replace(/\s+/g, " ")
     .trim();
+  if (bondNameMemo.size > 4000) bondNameMemo.clear();
+  bondNameMemo.set(raw, v);
+  return v;
 }
 
+const bondNormMemo = new Map();
 function normBondName(n) {
-  return bondBaseName(n).toLowerCase();
+  const raw = String(n ?? "");
+  let v = bondNormMemo.get(raw);
+  if (v === undefined) { v = bondBaseName(raw).toLowerCase(); if (bondNormMemo.size > 4000) bondNormMemo.clear(); bondNormMemo.set(raw, v); }
+  return v;
 }
 
 function upsertBond(list, name, value) {
@@ -1818,6 +1841,7 @@ function refreshHistoryMemory(chat, chatKey) {
 
 function invalidateHistoryMemory() {
   historyMemoryKey = null;
+  try { bumpScanEpoch(); } catch {}
 }
 
 function mergeBondLedger(prevList, parsedList) {
@@ -2459,7 +2483,7 @@ function charIndexFor(type, i) {
 }
 
 function bindJumpLinks() {
-  const els = document.querySelectorAll(".rpg-jump");
+  const els = hudAll(".rpg-jump");
   els.forEach((el) => {
     el.onclick = (e) => {
       e.preventDefault();
@@ -2879,11 +2903,11 @@ function renderBondsTab() {
 // Read the live inputs back into state WITHOUT re-rendering (keeps focus)
 function readBondInputs() {
   if (!Array.isArray(rpgState.bonds)) return;
-  document.querySelectorAll(".rpg-bond-name").forEach((el) => {
+  hudAll(".rpg-bond-name").forEach((el) => {
     const i = Number(el.dataset.i);
     if (rpgState.bonds[i]) rpgState.bonds[i].name = el.value;
   });
-  document.querySelectorAll(".rpg-bond-val").forEach((el) => {
+  hudAll(".rpg-bond-val").forEach((el) => {
     const i = Number(el.dataset.i);
     if (rpgState.bonds[i]) {
       rpgState.bonds[i].bond = clamp(parseBondValue(el.value), Number.NEGATIVE_INFINITY, 101);
@@ -2985,12 +3009,12 @@ function bindBondsTab() {
       if (!Array.isArray(rpgState.bonds)) rpgState.bonds = [];
       rpgState.bonds.push({ name: "", bond: 0 });
       renderRPG();
-      const inputs = document.querySelectorAll(".rpg-bond-name");
+      const inputs = hudAll(".rpg-bond-name");
       inputs[inputs.length - 1]?.focus();
     };
   }
 
-  document.querySelectorAll(".rpg-bond-del").forEach((el) => {
+  hudAll(".rpg-bond-del").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       readBondInputs();
@@ -3000,7 +3024,7 @@ function bindBondsTab() {
     };
   });
 
-  document.querySelectorAll(".rpg-bond-name, .rpg-bond-val").forEach((el) => {
+  hudAll(".rpg-bond-name, .rpg-bond-val").forEach((el) => {
     el.onclick = (e) => e.stopPropagation();
   });
 }
@@ -3123,7 +3147,7 @@ function renderTimersTab() {
 
 function readTimerInputs() {
   if (!Array.isArray(rpgState.timers)) return;
-  document.querySelectorAll(".rpg-timer-name").forEach((el) => {
+  hudAll(".rpg-timer-name").forEach((el) => {
     const i = Number(el.dataset.i);
     if (!rpgState.timers[i]) return;
     const raw = String(el.value || "").trim();
@@ -3132,7 +3156,7 @@ function readTimerInputs() {
     rpgState.timers[i].owner = looksOwned ? raw.slice(0, slash).trim() : "";
     rpgState.timers[i].name = looksOwned ? raw.slice(slash + 1).trim() : raw;
   });
-  document.querySelectorAll(".rpg-timer-val").forEach((el) => {
+  hudAll(".rpg-timer-val").forEach((el) => {
     const i = Number(el.dataset.i);
     const t = rpgState.timers[i];
     if (!t) return;
@@ -3142,7 +3166,7 @@ function readTimerInputs() {
     t.value = mins !== null && mins > 0 ? deadlineText(nowWorldMinutes() + mins) : typed;
     el.dataset.shown = typed;
   });
-  document.querySelectorAll(".rpg-timer-kind").forEach((el) => {
+  hudAll(".rpg-timer-kind").forEach((el) => {
     const i = Number(el.dataset.i);
     if (rpgState.timers[i]) rpgState.timers[i].kind = String(el.value || "CD").toUpperCase();
   });
@@ -3211,12 +3235,12 @@ function bindTimersTab() {
       if (!Array.isArray(rpgState.timers)) rpgState.timers = [];
       rpgState.timers.push({ owner: "", name: "", value: "1/1", kind: "CD" });
       renderRPG();
-      const inputs = document.querySelectorAll(".rpg-timer-name");
+      const inputs = hudAll(".rpg-timer-name");
       inputs[inputs.length - 1]?.focus();
     };
   }
 
-  document.querySelectorAll(".rpg-timer-del").forEach((el) => {
+  hudAll(".rpg-timer-del").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       readTimerInputs();
@@ -3226,7 +3250,7 @@ function bindTimersTab() {
     };
   });
 
-  document.querySelectorAll(".rpg-timer-name, .rpg-timer-val, .rpg-timer-kind").forEach((el) => {
+  hudAll(".rpg-timer-name, .rpg-timer-val, .rpg-timer-kind").forEach((el) => {
     el.onclick = (e) => e.stopPropagation();
   });
 }
@@ -3278,7 +3302,7 @@ function purgeBondsFromHistory(names) {
 
     const next = stripBondsFromText(msg.mes, keys);
     if (next !== msg.mes) {
-      msg.mes = next;
+      msg.mes = next; bumpScanEpoch();
       changed++;
     }
     // alternate swipes hold their own copy of the block
@@ -3367,7 +3391,7 @@ function purgeTimersFromHistory(list) {
 
     const next = stripTimersFromText(msg.mes, keys);
     if (next !== msg.mes) {
-      msg.mes = next;
+      msg.mes = next; bumpScanEpoch();
       changed++;
     }
     // alternate swipes hold their own copy of the block
@@ -3519,7 +3543,7 @@ function writeStateBackToChatMessage(stateObj, opts = {}) {
   if (opts.oocNote) notes = notes.filter((l) => !l.startsWith(OOC_PREFIX)).concat(opts.oocNote);
   if (notes.length) finalString = finalString.replace(/<\/rpg_state>\s*$/i, `${notes.join("\n")}\n</rpg_state>`);
 
-  msg.mes = msg.mes.replace(regex, finalString);
+  msg.mes = msg.mes.replace(regex, finalString); bumpScanEpoch();
 
   try { window.saveChat?.(); } catch (e) { console.warn("RPG HUD: saveChat failed", e); }
   return true;
@@ -4102,7 +4126,26 @@ function saveEditor() {
 }
 
 // --- 4. UI RENDERER ---
+// Each skin's stylesheet lives in <head>, added once and switched on or off
+// with the skin. (Writing a <style> into the panel on every redraw made the
+// browser re-read it and re-style the whole page, chat included, each time.)
+function skinCss(which) {
+  for (const [id, css] of [["rpg-classic-css", CLASSIC_ED_CSS], ["rpg-sao-style", SAO_CSS]]) {
+    let el = document.getElementById(id);
+    if (el && el.parentNode !== document.head) { el.remove(); el = null; }
+    if (!el) {
+      el = document.createElement("style");
+      el.id = id;
+      el.textContent = css.replace(/^\s*<style[^>]*>/, "").replace(/<\/style>\s*$/, "");
+      document.head.appendChild(el);
+    }
+    const want = (id === "rpg-sao-style") === (which === "sao");
+    if (el.disabled === want) el.disabled = !want;
+  }
+}
+
 function renderClassicSkin() {
+  try { skinCss("classic"); } catch {}
   let container = document.getElementById("rpg-hud-container");
   if (!container) {
     container = document.createElement("div");
@@ -4339,7 +4382,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
     }
 
     if (saoMeterEdit && meterEditIdx !== charIndex) saoMeterEdit = null;   // switched character: drop the draft
-    const meterEditorHtml = saoMeterEdit ? `${CLASSIC_ED_CSS}<div class="rpg-c-ed rpg-c-medit">${saoMetersSection(display)}</div>` : "";
+    const meterEditorHtml = saoMeterEdit ? `<div class="rpg-c-ed rpg-c-medit">${saoMetersSection(display)}</div>` : "";
     const hasMeters = Array.isArray(display.meters) && display.meters.length > 0;
     const metersHtml = saoMeterEdit ? meterEditorHtml
       : hasMeters ? renderMeters(display.meters, true)
@@ -4651,7 +4694,6 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         <div id="tab-notes" style="${tabStyle("notes")}">Notes</div>`}
       </div>
 
-      ${CLASSIC_ED_CSS}
       <div data-scroll-key="c:body:${activeTab}" style="height: ${hudBodyHeight()}px; overflow-y: auto; font-size: 0.8em; padding:5px; background:${SYS ? "rgba(var(--t-4_12_24, 4,12,24),0.55); border:1px solid rgba(var(--t-143_208_255, 143,208,255),0.22)" : "rgba(0,0,0,0.3)"}; scrollbar-gutter:${activeTab === "log" ? "auto" : "stable"};">
         ${activeTab === "party" ? renderPartyTab() : ""}
         ${activeTab === "log" ? classicLogHtml() : ""}
@@ -4905,7 +4947,7 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
         }
         renderRPG();
         if (el.hasAttribute("data-meter-add")) {
-          requestAnimationFrame(() => { const n = document.querySelectorAll(".rpg-sao-m-name"); n[n.length - 1]?.focus(); });
+          requestAnimationFrame(() => { const n = hudAll(".rpg-sao-m-name"); n[n.length - 1]?.focus(); });
         }
       };
     });
@@ -4982,7 +5024,7 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
 	    if (window.toastr) hudToast.info("Bond blocklist cleared for this chat.");
 	    checkMessage();
 	  };
-	  document.querySelectorAll(".rpg-settings-unblock-one").forEach((el) => {
+	  hudAll(".rpg-settings-unblock-one").forEach((el) => {
 	    el.onclick = (e) => {
 	      e.stopPropagation();
 	      const one = blockedBondList().find((b) => b.key === el.dataset.key);
@@ -5139,10 +5181,39 @@ function coreStateOf(inner) {
   return st;
 }
 
+// Parse every older reply's block a few at a time while the page is idle,
+// newest first, so opening the Log (or Undo) doesn't have to do it all at once.
+let warmJob = 0;
+function warmTurnCache(chat) {
+  if (!Array.isArray(chat) || uiSettings.loreOnly) return;
+  const job = ++warmJob;
+  let i = chat.length - 1;
+  const stop = Math.max(0, chat.length - 1000);      // the parse cache holds about 600 blocks: warm the newest
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(() => fn({ timeRemaining: () => 8 }), 60));
+  const step = (dl) => {
+    if (job !== warmJob) return;                     // another chat opened: stop
+    const t0 = performance.now();
+    while (i >= stop && (dl.timeRemaining() > 2 || performance.now() - t0 < 4)) {
+      const msg = chat[i--];
+      if (!msg || msg.is_user || typeof msg.mes !== "string") continue;
+      const inner = rpgInnerFromMessage(msg.mes);
+      if (inner && !turnParseCache.has(inner)) coreStateOf(inner);
+      if (performance.now() - t0 > 8) break;
+    }
+    if (i >= stop) idle(step, { timeout: 2000 });
+  };
+  idle(step, { timeout: 2000 });
+}
+
 // every AI message with a parseable block, oldest first
+let turnsMemo = { chat: null, sig: "", out: [] };
 function rpgTurnsOf(chat) {
+  if (!Array.isArray(chat)) return [];
+  // called several times per redraw (undo, locks, the log): only re-read the chat when it changed
+  const last = chat[chat.length - 1];
+  const sig = `${chat.length}|${String(last?.mes ?? "").length}|${last?.swipe_id ?? ""}|${scanEpoch}`;
+  if (turnsMemo.chat === chat && turnsMemo.sig === sig && turnsMemo.lastMes === last?.mes) return turnsMemo.out.slice();
   const out = [];
-  if (!Array.isArray(chat)) return out;
   chat.forEach((msg, i) => {
     if (!msg || msg.is_user || typeof msg.mes !== "string") return;
     const inner = rpgInnerFromMessage(msg.mes);
@@ -5150,7 +5221,8 @@ function rpgTurnsOf(chat) {
     const st = coreStateOf(inner);
     if (st) out.push({ idx: i, inner, state: st });
   });
-  return out;
+  turnsMemo = { chat, sig, out, lastMes: last?.mes };
+  return out.slice();
 }
 
 const tNum = (v) => { const n = barValue(v); return Number.isFinite(n) ? n : null; };
@@ -5489,24 +5561,39 @@ function applyTurnUndo(b, a, u) {
 
 // newest first; each entry is one AI message that had a block
 let turnLogCache = { sig: "", turns: [] };
+let turnDiffCache = new Map();
 function buildTurnLog(chat) {
   const turns = rpgTurnsOf(chat);
   const sig = `${currentChatKey(SillyTavern.getContext())}|${turns.length}|${turns.map((t) => t.inner.length).join(",")}`;
   if (sig === turnLogCache.sig) return turnLogCache.turns;
 
   const out = [];
+  const pairs = new Map();
   for (let i = 1; i < turns.length; i++) {
-    const changes = diffTurn(turns[i - 1].state, turns[i].state);
-    const wt = turns[i].state.world_time || {};
-    out.push({
-      idx: turns[i].idx,
+    // A turn's changes are worked out the first time something reads them:
+    // the log only shows the newest 20, and a new reply only adds one turn,
+    // so every older pair is diffed once (or never, if it's never shown).
+    const pk = `${turns[i].idx}|${turns[i - 1].inner.length}|${turns[i].inner.length}`;
+    const prev = turns[i - 1], cur = turns[i];
+    let had = turnDiffCache.get(pk);
+    if (had && (had.a !== prev.inner || had.b !== cur.inner)) had = null;
+    const slot = had || { a: prev.inner, b: cur.inner, list: null };
+    pairs.set(pk, slot);
+    const wt = cur.state.world_time || {};
+    const t = {
+      idx: cur.idx,
       n: i,
       when: `${worldWeekday(wt) ? worldWeekday(wt) + " " : ""}${wt.month || "?"} ${wt.day ?? "?"} ${wt.clock ? showClock(wt.clock) : ""}`.trim(),
-      where: turns[i].state.location || "",
-      changes,
+      where: cur.state.location || "",
+    };
+    Object.defineProperty(t, "changes", {
+      enumerable: true,
+      get() { if (!slot.list) slot.list = diffTurn(prev.state, cur.state); return slot.list; },
     });
+    out.push(t);
   }
   out.reverse();
+  turnDiffCache = pairs;                  // keep only what this chat still has
   turnLogCache = { sig, turns: out };
   return out;
 }
@@ -6092,7 +6179,7 @@ function saoDrawGhosts() {
 
   const cr = c.getBoundingClientRect();
   SAO_DRAG_KEYS.forEach((key) => {
-    const el = document.querySelector(`[data-drag="${key}"]`);
+    const el = hudOne(`[data-drag="${key}"]`);
     if (!el) return;
     const b = saoContentRect(el);
     if (!b) return;
@@ -6124,7 +6211,7 @@ function saoEnforceOnScreen() {
   let changed = false;
 
   SAO_DRAG_KEYS.forEach((key) => {
-    const el = document.querySelector(`[data-drag="${key}"]`);
+    const el = hudOne(`[data-drag="${key}"]`);
     if (!el) return;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return;
@@ -6154,13 +6241,13 @@ function saoEnforceOnScreen() {
 function saoPlacePanels() {
   // The column is draggable, so anchor the panels to where it actually is
   // rather than to a fixed inset. On narrow screens they stay left-aligned.
-  const col = document.querySelector(".rpg-sao-col");
+  const col = hudOne(".rpg-sao-col");
   const vw = window.innerWidth || 0;
   if (col && vw > 720) {
     const cr = col.getBoundingClientRect();
     const base = clamp(vw - cr.left + 14, 12, Math.max(12, vw - 360));
-    const menu = document.querySelector(".rpg-sao-menuwrap");
-    const panel = document.querySelector(".rpg-sao-panelwrap");
+    const menu = hudOne(".rpg-sao-menuwrap");
+    const panel = hudOne(".rpg-sao-panelwrap");
     if (menu) menu.style.right = `${Math.round(base)}px`;
     if (panel) {
       const shift = panel.classList.contains("helpshift")
@@ -6169,12 +6256,12 @@ function saoPlacePanels() {
     }
   }
 
-  const lit = document.querySelector(".rpg-sao-orb.on")
+  const lit = hudOne(".rpg-sao-orb.on")
            || document.getElementById("rpg-sao-diag");
-  const gear = document.querySelector('.rpg-sao-orb[data-tab="gear"]') || lit;
+  const gear = hudOne('.rpg-sao-orb[data-tab="gear"]') || lit;
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
 
-  document.querySelectorAll(".rpg-sao-panelwrap, .rpg-sao-menuwrap").forEach((wrap) => {
+  hudAll(".rpg-sao-panelwrap, .rpg-sao-menuwrap").forEach((wrap) => {
     const box = wrap.querySelector(".rpg-sao-panel, .rpg-sao-menu");
     const notch = wrap.querySelector(".rpg-sao-notch");
     if (!box) return;
@@ -6210,7 +6297,7 @@ function saoPlacePanels() {
     notch.style.left = `${Math.round(nb.right - w.left)}px`;
   });
 
-  document.querySelectorAll(".rpg-sao-timers").forEach((el) => {
+  hudAll(".rpg-sao-timers").forEach((el) => {
     el.style.top = "0px";
     const r = el.getBoundingClientRect();
     const frac = r.top - Math.round(r.top);
@@ -6219,7 +6306,7 @@ function saoPlacePanels() {
 }
 
 function saoFitName() {
-  const block = document.querySelector(".rpg-sao-block");
+  const block = hudOne(".rpg-sao-block");
   const el = block && block.querySelector(".rpg-sao-name");
   if (block && el) {
     block.classList.remove("over");          // measure in the narrow column
@@ -6229,12 +6316,11 @@ function saoFitName() {
   // Same idea for party, NPC and enemy rows, but only the rows that need it.
   // Stacking every row would double the column's height; leaving them all
   // ellipsised makes two similarly named enemies indistinguishable.
-  document.querySelectorAll(".rpg-sao-row").forEach((row) => {
-    const tag = row.querySelector(".rpg-sao-tag");
-    if (!tag) return;
-    row.classList.remove("stacked");
-    if (tag.scrollWidth > tag.clientWidth + 1) row.classList.add("stacked");
-  });
+  // all the writes, then all the reads, then all the writes: measuring row by
+  // row between changes made the browser lay the bars out again for every row
+  const rows = [...hudAll(".rpg-sao-row")].map((row) => ({ row, tag: row.querySelector(".rpg-sao-tag") })).filter((r) => r.tag);
+  rows.forEach((r) => r.row.classList.remove("stacked"));
+  rows.map((r) => r.tag.scrollWidth > r.tag.clientWidth + 1).forEach((over, i) => { if (over) rows[i].row.classList.add("stacked"); });
 }
 
 // one hue sweep: green at full, yellow at half, red at empty
@@ -6387,9 +6473,12 @@ function saoBarSvg(W, H, pctVal, c1, c2) {
 // ships empty and this fills every .rpg-sao-bar after layout.
 function saoDrawBar(el, p) {
   // the box's exact size: clientWidth/Height round to whole pixels, and at a
-  // Bar size like 70% (5.6px tall) the drawing then didn't match its box
-  const q = el.getBoundingClientRect();
-  const W = Math.round(q.width * 100) / 100, H = Math.round(q.height * 100) / 100;
+  // Bar size like 70% (5.6px tall) the drawing then didn't match its box.
+  // Measured once per redraw (saoPaintBars measures them all first), not on
+  // every animation frame of every bar.
+  let sz = el._rpgSize;
+  if (!sz) { const q = el.getBoundingClientRect(); sz = el._rpgSize = { W: Math.round(q.width * 100) / 100, H: Math.round(q.height * 100) / 100 }; }
+  const { W, H } = sz;
   if (!W || !H) return;
   el.innerHTML = saoBarSvg(W, H, p, el.dataset.c1 || "#b9f56d", el.dataset.c2 || "#63c322");
 }
@@ -6535,7 +6624,7 @@ const ALO_BAR_LEN  = { big: 230, small: 150 };
 const ALO_PLAYER_BAR_H = 20;   // px at 100%; the plate is taller, the bars aren't
 
 function saoPaintAloPlates() {
-  const plates = Array.from(document.querySelectorAll(".rpg-alo-plate"));
+  const plates = Array.from(hudAll(".rpg-alo-plate"));
   if (!plates.length) return;
   const c = document.getElementById("rpg-hud-container");
   const ui = parseFloat(c ? getComputedStyle(c).getPropertyValue("--rpg-sao-ui") : "") || 1;
@@ -6545,12 +6634,16 @@ function saoPaintAloPlates() {
   // Characters carry their name above the bars, so only the player's plate
   // has a name compartment to size.
 
-  plates.forEach((el) => {
+  // measure every plate before changing any, so the page is laid out once
+  const sizes = plates.map((el) => {
     const small = el.classList.contains("small");
-    const H = Math.round(el.getBoundingClientRect().height * 100) / 100;
-    if (!H) return;
     const nameEl0 = el.querySelector(".rpg-alo-name");
-    const nameW = small ? 0 : Math.min(nameEl0 ? nameEl0.scrollWidth : 0, ALO_NAME_CAP.big * ui);
+    return { small, H: Math.round(el.getBoundingClientRect().height * 100) / 100, nameScroll: small || !nameEl0 ? 0 : nameEl0.scrollWidth };
+  });
+  plates.forEach((el, pi) => {
+    const { small, H, nameScroll } = sizes[pi];
+    if (!H) return;
+    const nameW = small ? 0 : Math.min(nameScroll, ALO_NAME_CAP.big * ui);
     const geo = aloPlateGeom(H, nameW, Math.round(ALO_BAR_LEN[small ? "small" : "big"] * ui),
                              small, Math.round(ALO_PLAYER_BAR_H * ui));
 
@@ -6864,7 +6957,9 @@ function saoPaintBars() {
   const animate = uiSettings.saoAnimate !== false
     && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
-  document.querySelectorAll(".rpg-sao-bar").forEach((el) => {
+  const bars = [...hudAll(".rpg-sao-bar")];
+  bars.forEach((el) => { const q = el.getBoundingClientRect(); el._rpgSize = { W: Math.round(q.width * 100) / 100, H: Math.round(q.height * 100) / 100 }; });
+  bars.forEach((el) => {
     const target = clamp(parseFloat(el.dataset.p || "0"), 0, 100);
     const key = el.dataset.key;
 
@@ -7544,6 +7639,19 @@ function bindNotes(root) {
 }
 
 const NOTES_CSS = `
+/* word changes in alerts and the Log */
+.rpg-wdt-del{text-decoration:line-through; color:#ffd6cf; background:rgba(0,0,0,.18); padding:0 2px; border-radius:2px}
+.rpg-wdt-ins{color:#e4ffd9; background:rgba(255,255,255,.14); padding:0 2px; border-radius:2px}
+/* the Log tab, as classes: a long log was a lot of repeated inline style */
+.rpg-cl-turn{padding:4px 0 5px; border-bottom:1px solid #333}
+.rpg-c-turnhead{display:flex; justify-content:space-between; gap:8px; cursor:pointer; margin-bottom:2px}
+.rpg-cl-when{color:#999; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0}
+.rpg-cl-row{display:flex; align-items:flex-start; gap:5px; padding:1px 0}
+.rpg-cl-txt{flex:1; min-width:0; overflow-wrap:anywhere}
+.rpg-cl-dot{font-weight:bold; margin-right:4px; color:#888}
+.rpg-cl-dot.good{color:#66bb6a} .rpg-cl-dot.bad{color:#ef5350}
+.rpg-cl-sub{color:#aaa}
+.rpg-cl-none{opacity:.5; font-style:italic}
 /* the tab row centres itself when it doesn't need to scroll (auto margins drop to 0 once it overflows) */
 #rpg-tab-strip > :first-child{margin-left:auto}
 #rpg-tab-strip > :last-child{margin-right:auto}
@@ -8151,7 +8259,7 @@ function renderLoreFull() {
   const skin = uiSettings.skin || "classic";
   const kind = skin === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic";
   el.className = kind;
-  const src = (skin === "sao" && document.querySelector(".rpg-sao-panel")) || document.getElementById("rpg-hud-container");
+  const src = (skin === "sao" && hudOne(".rpg-sao-panel")) || document.getElementById("rpg-hud-container");
   let font = "";
   try { font = src ? getComputedStyle(src).fontFamily : ""; } catch {}
   el.style.fontFamily = font || (kind === "classic" ? (uiSettings.fontFamily || "'Courier New', Courier, monospace") : sysFontStack());
@@ -8202,8 +8310,7 @@ const LORE_CSS = `
 .rpg-lore-acts button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
 #rpg-lore-fs{display:inline-grid; place-items:center; min-width:26px}
 /* the controls that follow the list as it scrolls */
-.rpg-lore-head{position:sticky; top:-5px; z-index:4; display:flex; flex-direction:column; gap:5px; margin:-5px -5px 0; padding:5px 5px 6px;
-  backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px)}
+.rpg-lore-head{position:sticky; top:-5px; z-index:4; display:flex; flex-direction:column; gap:5px; margin:-5px -5px 0; padding:5px 5px 6px}
 .rpg-lore-head.slim{flex-direction:row; align-items:center; gap:5px; margin:0 -5px; padding:4px 5px 5px}
 .rpg-lore-head.slim .sp{flex:1}
 .rpg-lore-head.slim #rpg-lore-search{flex:1; min-width:0}
@@ -8222,7 +8329,7 @@ const LORE_CSS = `
 .rpg-lore-jumps{position:sticky; bottom:2px; height:0; z-index:3; pointer-events:none}
 .rpg-lore-jumps .in{position:absolute; right:0; bottom:0; display:flex; flex-direction:column; gap:5px}
 .rpg-lore-jump{width:26px; height:26px; border-radius:50%; padding:0; display:grid; place-items:center; cursor:pointer;
-  color:#fff; background:rgba(40,40,44,.35); border:1px solid rgba(160,160,170,.7); backdrop-filter:blur(1px);
+  color:#fff; background:rgba(40,40,44,.45); border:1px solid rgba(160,160,170,.7);
   opacity:0; transform:scale(.8); pointer-events:none; transition:opacity .2s, transform .2s, background .2s}
 .rpg-lore-jump svg{display:block}
 .rpg-lore-jump.show{opacity:.5; transform:none; pointer-events:auto}
@@ -8233,12 +8340,12 @@ const LORE_CSS = `
 /* full screen */
 #rpg-lore-full{position:fixed; inset:0; z-index:10050; display:flex; justify-content:center; box-sizing:border-box;
   padding:max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
-  font-size:15px; line-height:1.35; backdrop-filter:blur(3px); -webkit-backdrop-filter:blur(3px)}
+  font-size:15px; line-height:1.35}
 #rpg-lore-full .rpg-lore-fs-body{width:100%; max-width:900px; overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch;
   padding:12px 14px 24px; box-sizing:border-box; border-radius:4px}
 #rpg-lore-full .rpg-lore .rpg-notes-row.top > button, #rpg-lore-full .rpg-notes-seg button{padding:4px 11px}
 #rpg-lore-full .rpg-lore .x{max-height:none}
-#rpg-lore-full.classic{background:rgba(0,0,0,.6)}
+#rpg-lore-full.classic{background:rgba(0,0,0,.72)}
 #rpg-lore-full.classic .rpg-lore-fs-body{background:#0d0d0d; color:#ddd; border:2px solid #C0A040}
 #rpg-lore-full.system{background:rgba(2,6,14,.6)}
 #rpg-lore-full.system .rpg-lore-fs-body{background:rgba(5,12,24,.97); color:#dff1ff; border:1px solid rgba(143,208,255,.55); box-shadow:0 0 18px rgba(90,170,255,.35), inset 0 0 14px rgba(60,140,230,.15)}
@@ -8727,7 +8834,7 @@ function saoSaveListEdit() {
 }
 
 function saoBindListEditor() {
-  document.querySelectorAll(".rpg-quest-edit").forEach((el) => {
+  hudAll(".rpg-quest-edit").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const items = (Array.isArray(rpgState.quests) ? rpgState.quests : []).map(String);
@@ -8735,7 +8842,7 @@ function saoBindListEditor() {
       renderRPG();
     };
   });
-  document.querySelectorAll(".rpg-sao-ico[data-list]").forEach((el) => {
+  hudAll(".rpg-sao-ico[data-list]").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const { display } = getActiveData();
@@ -8747,7 +8854,7 @@ function saoBindListEditor() {
       renderRPG();
     };
   });
-  const box = document.querySelector(".rpg-sao-leditor");
+  const box = hudOne(".rpg-sao-leditor");
   if (!box || !saoListEdit) return;
   box.querySelectorAll(".rpg-sao-ledit-text").forEach((el) => {
     el.oninput = () => { const r = saoListEdit.rows[+el.dataset.i]; if (r) r.text = el.value; };
@@ -8776,7 +8883,7 @@ function saoBindListEditor() {
   one("rpg-sao-ledit-add", () => {
     saoListEdit.rows.push({ text: "", orig: "" });
     renderRPG();
-    requestAnimationFrame(() => { const t = document.querySelectorAll(".rpg-sao-ledit-text"); t[t.length - 1]?.focus(); });
+    requestAnimationFrame(() => { const t = hudAll(".rpg-sao-ledit-text"); t[t.length - 1]?.focus(); });
   });
   one("rpg-sao-ledit-cancel", () => { saoListEdit = null; renderRPG(); });
   one("rpg-sao-ledit-save", saoSaveListEdit);
@@ -8877,7 +8984,7 @@ function saoBindMasteryEditor() {
     renderRPG();
   };
 
-  const body = document.querySelector(".rpg-sao-mseditor");
+  const body = hudOne(".rpg-sao-mseditor");
   if (!body || !saoMasteryEdit) return;
 
   const field = (cls, key) => body.querySelectorAll(cls).forEach((el) => {
@@ -8897,7 +9004,7 @@ function saoBindMasteryEditor() {
     saoMasteryEdit.push({ name: "", curr: "0", max: "100", tail: "", orig: "" });
     renderRPG();
     requestAnimationFrame(() => {
-      const names = document.querySelectorAll(".rpg-sao-ms-name");
+      const names = hudAll(".rpg-sao-ms-name");
       names[names.length - 1]?.focus();
     });
   });
@@ -9073,7 +9180,7 @@ function rewriteMeterHistory(who, edits, depth) {
 }
 
 function saoBindMeterEditor() {
-  const body = document.querySelector(".rpg-sao-meditor");
+  const body = hudOne(".rpg-sao-meditor");
   const edit = document.getElementById("rpg-sao-m-edit");
   if (edit) edit.onclick = (e) => { e.stopPropagation(); saoStartMeterEdit(); renderRPG(); };
   if (!body || !saoMeterEdit) return;
@@ -9129,7 +9236,7 @@ function saoBindMeterEditor() {
     saoMeterEdit.push({ name: "", curr: "0", max: "100", color: "#26a69a", custom: false, icon: "", orig: "" });
     renderRPG();
     requestAnimationFrame(() => {
-      const names = document.querySelectorAll(".rpg-sao-m-name");
+      const names = hudAll(".rpg-sao-m-name");
       names[names.length - 1]?.focus();
     });
   });
@@ -9258,7 +9365,7 @@ function saoRestoreScroll(root) {
 
 // Jump-to-top / jump-to-bottom, shown only when there's somewhere to jump to.
 function saoBindJumps() {
-  document.querySelectorAll(".rpg-sao-panel").forEach((panel) => {
+  hudAll(".rpg-sao-panel").forEach((panel) => {
     const body = panel.querySelector(".rpg-sao-body");
     const up = panel.querySelector(".rpg-sao-jumpto.up");
     const down = panel.querySelector(".rpg-sao-jumpto.down");
@@ -9292,6 +9399,7 @@ let turnUndo = null;   // { key, idx, before, after }
 
 function setMessageText(msg, text) {
   msg.mes = text;
+  bumpScanEpoch();             // cached reads of the chat are out of date
   // the active swipe keeps its own copy; without this, swiping away and back
   // would bring the undone state straight back
   if (Array.isArray(msg.swipes) && Number.isInteger(msg.swipe_id) && msg.swipe_id in msg.swipes) {
@@ -9636,7 +9744,7 @@ function classicEditorOpen() {
 function classicBindEditors() {
   saoBindListEditor();
   saoBindMasteryEditor();
-  document.querySelectorAll(".rpg-c-ed .rpg-sao-mv").forEach((el) => {
+  hudAll(".rpg-c-ed .rpg-sao-mv").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const rows = reorderRows(el.dataset.kind);
@@ -10048,7 +10156,7 @@ const FOG_CSS = `
 .rpg-fog #rpg-fog-dock svg{width:20px; height:20px; overflow:visible; filter:drop-shadow(0 0 3px var(--sg))}
 .rpg-fog #rpg-fog-dock .fog-star{transform-origin:12px 12px}
 .rpg-fog .fog-dock.open #rpg-fog-dock .fog-star{transform:rotate(45deg) scale(.9)}
-.rpg-fog .fog-dock.open #rpg-fog-dock svg{animation:fogDockSpin 14s linear infinite}
+.rpg-fog .fog-dock.open #rpg-fog-dock svg{animation:fogDockSpin 14s linear infinite; will-change:transform}
 .rpg-fog .fog-dock.open.anim #rpg-fog-dock .fog-star{animation:fogDockTurn .35s ease-out both}
 .rpg-fog .fog-dock.anim:not(.open) #rpg-fog-dock .fog-star{animation:fogDockUnturn .3s ease-out both}
 @keyframes fogDockSpin{to{transform:rotate(360deg)}}
@@ -10062,7 +10170,7 @@ const FOG_CSS = `
 .rpg-fog-orb .fog-orb{-webkit-touch-callout:none; -webkit-user-select:none}
 .rpg-fog-orb.dragging .fog-orb{cursor:grabbing; transition:none}
 .rpg-fog-orb.locked .fog-orb{touch-action:manipulation}
-.rpg-fog-orb .fog-orb svg{width:26px; height:26px; overflow:visible; animation:fogDockSpin 14s linear infinite;
+.rpg-fog-orb .fog-orb svg{width:26px; height:26px; overflow:visible; animation:fogDockSpin 14s linear infinite; will-change:transform;
   filter:drop-shadow(0 0 3px var(--orb-tint)) drop-shadow(0 0 1px rgba(0,0,0,.8))}
 @media (prefers-reduced-motion: reduce){.rpg-fog-orb .fog-orb svg{animation:none}}
 /* Gray Fog's side-tab form: a silver-edged tab on the right edge with the same star */
@@ -10071,7 +10179,7 @@ const FOG_CSS = `
   background:radial-gradient(circle at 40% 35%, #3c3e48, #18181d 75%); border:1px solid rgba(214,217,226,.8); border-right:0; border-radius:8px 0 0 8px;
   box-shadow:inset 0 0 0 2px rgba(18,18,23,.9), inset 0 0 0 3px rgba(214,217,226,.22), 0 2px 12px rgba(0,0,0,.6), 0 0 12px rgba(200,205,225,.22);
   -webkit-tap-highlight-color:transparent}
-.rpg-fog-tab .fog-tab svg{width:22px; height:22px; overflow:visible; animation:fogDockSpin 14s linear infinite;
+.rpg-fog-tab .fog-tab svg{width:22px; height:22px; overflow:visible; animation:fogDockSpin 14s linear infinite; will-change:transform;
   filter:drop-shadow(0 0 3px var(--orb-tint)) drop-shadow(0 0 1px rgba(0,0,0,.8))}
 .rpg-fog-tab.dragging .fog-tab{cursor:grabbing}
 .rpg-fog-tab.fog-orb-in{animation:fogTabIn ${FOG_ORB_MS}ms cubic-bezier(.3,1.3,.5,1) both}
@@ -10237,8 +10345,31 @@ const cssUrl = (u) => `url("${String(u).replace(/["\\\n\r]/g, (c) => "\\" + c.ch
 function emblemBackground(l, skin) {
   if (l.src === "builtin") return FOG_SIGIL;
   if (l.src === "url") return /^https?:\/\/\S+$/i.test(String(l.url).trim()) ? cssUrl(l.url.trim()) : "";
-  if (l.src === "upload") { const d = emblemUpload(skin, l.id); return d ? cssUrl(d) : ""; }
+  if (l.src === "upload") { const d = emblemUpload(skin, l.id); return d ? emblemBlobCss(d) : ""; }
   return "";
+}
+// An uploaded picture is a data: URL that can run to megabytes. Handing that
+// string to the panel's style on every redraw makes the browser re-read it
+// each time; a blob: URL made once is a short string and decodes once.
+const emblemBlobs = new Map();     // data URL -> css url(blob:...)
+function emblemBlobCss(data) {
+  const had = emblemBlobs.get(data);
+  if (had) return had;
+  let css = "";
+  try {
+    const m = /^data:([^;,]+)?(;base64)?,/.exec(data);
+    if (m && m[2] && typeof Blob === "function" && window.URL?.createObjectURL) {
+      const bin = atob(data.slice(m[0].length));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      css = `url("${URL.createObjectURL(new Blob([bytes], { type: m[1] || "image/png" }))}")`;
+    }
+  } catch {}
+  if (!css) css = cssUrl(data);
+  // a replaced picture's old blob is let go
+  if (emblemBlobs.size >= 12) { const [k, v] = emblemBlobs.entries().next().value; emblemBlobs.delete(k); try { URL.revokeObjectURL(/blob:[^")]+/.exec(v)?.[0]); } catch {} }
+  emblemBlobs.set(data, css);
+  return css;
 }
 const EMBLEM_SHAPES = {
   circle: "circle(50%)", rounded: "inset(0 round 16%)",
@@ -10251,7 +10382,13 @@ function emblemLayersHtml() {
 function applyEmblem(container) {
   if (!container) return;
   const skin = uiSettings.skin, layers = emblemLayers(skin);
-  const W = container.clientWidth || 300;
+  if (!layers.length) return;
+  // The panel's width is known from the settings (min(width, screen - 28) less
+  // its 1px border), so there's no need to make the browser lay the freshly
+  // drawn panel out just to measure it.
+  const W = container.id === "rpg-hud-container" && !emblemEditOpen
+    ? Math.max(1, Math.min(Math.max(220, Number(uiSettings.hudWidth) || 280), (window.innerWidth || 1000) - 28) - 2)
+    : (container.clientWidth || 300);
   container.querySelectorAll(".sys-emblem[data-layer]").forEach((el) => {
     const l = layers[+el.dataset.layer];
     const bg = l ? emblemBackground(l, skin) : "";
@@ -11167,9 +11304,10 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.4", items: [
+  { build: "2026-11-28.5", items: [
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Step back through earlier replies with the arrows. Kept on this device for the last 20 replies of each chat.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
+    "Faster, most of all in long chats and on phones and tablets: the HUD no longer re-styles the whole page (chat included) every time it redraws, a new reply is read and drawn once instead of several times, background pictures are handed to the browser once instead of on every redraw, the Log only works out the turns it shows, and SAO's bars are measured once per redraw. Nothing looks different.",
     "New option, Lore & Notes only (top of Settings): turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs, for bots that aren't RPGs. Turn it off to get everything back.",
   ] },
   { build: "2026-11-15.8", items: [
@@ -11438,17 +11576,15 @@ function classicLogHtml() {
   const dot = { good: "#66bb6a", bad: "#ef5350", neutral: "#888" };
   const locks = newestTurnLocks(ctx).set;
   const html = turns.slice(0, saoLogShown).map((t, ti) => `
-    <div style="padding:4px 0 5px; border-bottom:1px solid #333;">
-      <div class="rpg-c-turnhead" data-mes="${t.idx}" title="Jump to this message"
-           style="display:flex; justify-content:space-between; gap:8px; cursor:pointer; margin-bottom:2px;">
+    <div class="rpg-cl-turn">
+      <div class="rpg-c-turnhead" data-mes="${t.idx}" title="Jump to this message">
         <b>Turn ${t.n}</b>
-        <span style="color:#999; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0;">
-          ${escHtml(t.when)}${t.where ? " \u00B7 " + escHtml(t.where) : ""}</span>
+        <span class="rpg-cl-when">${escHtml(t.when)}${t.where ? " \u00B7 " + escHtml(t.where) : ""}</span>
       </div>
       ${t.changes.length ? t.changes.map((c, ci) => `
-        <div style="display:flex; align-items:flex-start; gap:5px; padding:1px 0;">
-          <span style="flex:1; min-width:0; overflow-wrap:anywhere;"><span style="color:${dot[c.tone] || dot.neutral}; font-weight:bold; margin-right:4px;">\u2022</span>${c.diff
-            ? `~ ${escHtml(c.diff.label)}: <b>${escHtml(c.diff.name)}</b><br><span style="color:#aaa;">${wordDiffHtml(c.diff.before, c.diff.after, "toast")}</span>`
+        <div class="rpg-cl-row">
+          <span class="rpg-cl-txt"><span class="rpg-cl-dot ${dot[c.tone] ? c.tone : ""}">\u2022</span>${c.diff
+            ? `~ ${escHtml(c.diff.label)}: <b>${escHtml(c.diff.name)}</b><br><span class="rpg-cl-sub">${wordDiffHtml(c.diff.before, c.diff.after, "toast")}</span>`
             : escHtml(c.text)}</span>
           ${ti === 0 && c.u
             ? `<button class="rpg-c-lock" data-lid="${escAttr(lockId(c.u))}" title="${locks.has(lockId(c.u)) ? "Locked: kept by Undo last turn. Tap to unlock." : "Lock: keep this when undoing the whole turn"}"
@@ -11459,7 +11595,7 @@ function classicLogHtml() {
                  style="flex:0 0 auto; padding:0 4px; font-size:0.85em; cursor:pointer; background:none; color:#aaa; border:1px solid #555; border-radius:2px;">\u21B6</button>`
             : ""}
         </div>`).join("")
-        : `<div style="opacity:0.5; font-style:italic;">No changes.</div>`}
+        : `<div class="rpg-cl-none">No changes.</div>`}
     </div>`).join("");
 
   const more = turns.length > saoLogShown
@@ -11473,13 +11609,13 @@ function classicBindLog() {
   one("rpg-c-undo", saoUndoLastTurn);
   one("rpg-c-redo", saoRedoLastTurn);
   one("rpg-c-log-more", () => { saoLogShown += 20; renderRPG(); });
-  document.querySelectorAll(".rpg-c-lock").forEach((el) => {
+  hudAll(".rpg-c-lock").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); toggleLock(el.dataset.lid); };
   });
-  document.querySelectorAll(".rpg-c-revert").forEach((el) => {
+  hudAll(".rpg-c-revert").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); saoUndoChange(parseInt(el.dataset.ci, 10), el.dataset.text); };
   });
-  document.querySelectorAll(".rpg-c-turnhead").forEach((el) => {
+  hudAll(".rpg-c-turnhead").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const mes = document.querySelector(`#chat .mes[mesid="${el.dataset.mes}"]`);
@@ -11487,7 +11623,7 @@ function classicBindLog() {
       else if (window.toastr) hudToast.info("That message isn't loaded in the chat view.");
     };
   });
-  document.querySelectorAll(".rpg-c-tuse").forEach((el) => {
+  hudAll(".rpg-c-tuse").forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); spendTimerCharge(el.dataset.key); };
   });
 }
@@ -11598,9 +11734,9 @@ function measureLayoutReport() {
     `build ${HUD_BUILD} | style ${uiSettings.saoBarStyle} | bar size ${uiSettings.saoUiScale ?? 100}% | font ${uiSettings.saoFont} | backing ${!!uiSettings.saoTextBacking}`,
     `screen ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x | ${navigator.userAgent}`,
   ];
-  const v = document.querySelector(".rpg-sao-vitals");
+  const v = hudOne(".rpg-sao-vitals");
   lines.push(`vitals: ${box(v)} | ${cs(v, "width", "max-width", "zoom", "transform")}`);
-  [...document.querySelectorAll(".rpg-blk-row")].slice(0, 4).forEach((row, i) => {
+  [...hudAll(".rpg-blk-row")].slice(0, 4).forEach((row, i) => {
     const name = row.querySelector(".rpg-blk-name")?.textContent || "?";
     const tile = row.querySelector(".rpg-blk-tile"), bars = row.querySelector(".rpg-blk-bars"),
           hp = row.querySelector(".rpg-sao-bar.blkhp"), line = row.querySelector(".rpg-blk-line"),
@@ -11615,7 +11751,7 @@ function measureLayoutReport() {
     lines.push(`  svg:   ${box(svg)}`);
     if (group) lines.push(`  group: ${box(group)} | ${cs(group, "padding-left", "margin-left", "opacity", "display")}`);
   });
-  if (!document.querySelector(".rpg-blk-row")) lines.push("", "No ALfheim (New) rows on screen. Switch Bar style to ALfheim (New) and make sure a party member or NPC is showing.");
+  if (!hudOne(".rpg-blk-row")) lines.push("", "No ALfheim (New) rows on screen. Switch Bar style to ALfheim (New) and make sure a party member or NPC is showing.");
   layoutReportText = lines.join("\n");
 }
 
@@ -11844,6 +11980,7 @@ function saoIndicatorClass(status) {
 
 // ---- the skin -----------------------------------------------------------
 function renderSaoSkin() {
+  try { skinCss("sao"); } catch {}
   let container = document.getElementById("rpg-hud-container");
   if (!container) {
     container = document.createElement("div");
@@ -12060,7 +12197,7 @@ function renderSaoSkin() {
       : "";
 
     saoSaveScroll(container);
-    container.innerHTML = SAO_CSS + vitals + orbs + panelHtml + menuHtml + clockHtml + layoutBar;
+    container.innerHTML = vitals + orbs + panelHtml + menuHtml + clockHtml + layoutBar;
     saoRestoreScroll(container);
 
     saoFitName();          // may change the bar width, so run it first
@@ -12088,7 +12225,7 @@ function renderSaoSkin() {
 }
 
 function saoBind() {
-  const on = (sel, fn) => document.querySelectorAll(sel).forEach((el) => {
+  const on = (sel, fn) => hudAll(sel).forEach((el) => {
     el.onclick = (e) => { e.stopPropagation(); fn(el, e); };
   });
 
@@ -12241,7 +12378,7 @@ function saoBind() {
   const tilePick = document.getElementById("rpg-sao-tilecolor");
   if (tilePick) {
     const key = tilePick.dataset.key;
-    const tiles = () => document.querySelectorAll(`.rpg-blk-tile[data-tkey="${CSS.escape(key)}"]`);
+    const tiles = () => hudAll(`.rpg-blk-tile[data-tkey="${CSS.escape(key)}"]`);
     tilePick.onclick = (e) => e.stopPropagation();
     // while choosing: recolour the tile in place, no redraw, so the picker stays open
     tilePick.oninput = () => tiles().forEach((t) => { t.style.backgroundColor = tilePick.value; });
@@ -12352,7 +12489,7 @@ function saoBind() {
     if (window.toastr) hudToast.info("Bond blocklist cleared for this chat.");
     checkMessage();
   });
-  document.querySelectorAll(".rpg-sao-unblock-one").forEach((el) => {
+  hudAll(".rpg-sao-unblock-one").forEach((el) => {
     el.onclick = (e) => {
       e.stopPropagation();
       const one = blockedBondList().find((b) => b.key === el.dataset.key);
@@ -13167,6 +13304,9 @@ button.rpg-sao-who-name{cursor:pointer; text-decoration:underline; text-decorati
 #rpg-sao-layout-bar button.ghost{background:transparent; color:#cfcbc2; border:1px solid #4a4d55}
 #rpg-sao-layout-bar button.ghost.on{color:#f2c141; border-color:#f2c141}
 
+/* Touch screens redo a backdrop blur on every frame the chat scrolls under it;
+   at 1-2px it's barely visible, so phones and tablets go without */
+@media (hover: none){ #rpg-hud-container [class*="rpg-sao"], #rpg-hud-container.rpg-sao-bk .rpg-sao-group{backdrop-filter:none !important; -webkit-backdrop-filter:none !important} }
 @keyframes rpgSaoFadeIn{ from{opacity:0} to{opacity:1} }
 @keyframes rpgSaoRise{ from{opacity:0; transform:translateY(8px)} to{opacity:1; transform:none} }
 @keyframes rpgSaoDotIn{
@@ -13738,13 +13878,30 @@ function parsePipeFormat(text) {
   return newState;
 }
 
-const checkMessage = async (manual = false) => {
+// What the last automatic scan saw. SillyTavern fires several events per reply
+// and the chat observer fires again after streaming ends; when nothing changed
+// since the last scan, the repeat is skipped instead of parsing and redrawing.
+let scanSeen = "";
+function scanSignature(context, chat) {
+  const last = chat[chat.length - 1];
+  return `${currentChatKey(context)}|${chat.length}|${last?.swipe_id ?? ""}|${last?.is_user ? 1 : 0}|${String(last?.mes ?? "").length}|${scanEpoch}|${uiSettings.loreOnly ? 1 : 0}`;
+}
+let scanSeenMes = null;
+const checkMessage = async (manual = false, auto = false) => {
   if (bondsEditMode || timersEditMode) return;
   if (manual) console.log("RPG HUD: Manual Scan...");
 
   const context = SillyTavern.getContext();
   const chat = context?.chat;
   if (!Array.isArray(chat) || chat.length === 0) return;
+  if (auto && !manual) {
+    const sig = scanSignature(context, chat);
+    const mes = chat[chat.length - 1]?.mes;
+    if (sig === scanSeen && mes === scanSeenMes) return;          // nothing new since the last scan
+    scanSeen = sig; scanSeenMes = mes;
+  } else {
+    scanSeen = ""; scanSeenMes = null;
+  }
   const chatKey = currentChatKey(context);
   if (chatKey !== lastChatKey) {
     lastChatKey = chatKey;
@@ -13753,13 +13910,14 @@ const checkMessage = async (manual = false) => {
     timerMemory = [];
     historyMemoryKey = null;
     loadBondBlocklist(chatKey);       // also loads who auto-add has added in this chat
+    warmTurnCache(chat);              // read older replies' blocks in spare moments, so the Log opens fast
   }
-  renderRPG();
-  if (uiSettings.loreOnly) return;    // Lore & Notes only: replies aren't read for a state block
+  if (uiSettings.loreOnly) { renderRPG(); return; }   // Lore & Notes only: replies aren't read for a state block
 
   const rawBlock = findLatestRpgBlock(chat);
   if (!rawBlock) {
     if (manual) console.warn("RPG HUD: no <rpg_state> block found in recent messages");
+    renderRPG();
     return;
   }
 
@@ -13790,6 +13948,7 @@ const checkMessage = async (manual = false) => {
 
   console.error("RPG HUD Parse Error:", err);
   if (manual && window.toastr) hudToast.error("Pipe Parser failed to read the block.");
+  try { renderRPG(); } catch {}
 }
 };
 
@@ -13803,7 +13962,7 @@ const setupObserver = () => {
   const observer = new MutationObserver(() => {
     if (scanTimer) clearTimeout(scanTimer);
     scanTimer = setTimeout(() => {
-      checkMessage();
+      checkMessage(false, true);
     }, 1200);
   });
   observer.observe(chatContainer, { childList: true, subtree: true });
@@ -13850,7 +14009,7 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
     // small delay: some events fire before chat[] is updated
     setTimeout(() => {
       if (name === "MESSAGE_RECEIVED" && !uiSettings.loreOnly) { try { if (scrubBlockedFromLatest()) invalidateHistoryMemory(); } catch {} }
-      checkMessage();
+      checkMessage(false, true);
     }, 150);
   });
 });
