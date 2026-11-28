@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.17";
+const HUD_BUILD = "2026-11-28.18";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -11717,7 +11717,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.17", items: [
+  { build: "2026-11-28.18", items: [
     "New option, Lore tab (top of Settings, on by default): turn it off and the Lore tab goes away and the HUD does no lorebook work at all when you send.",
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
@@ -11919,7 +11919,13 @@ let classicInfo = null;   // null | "help" | "log"
 
 const CLASSIC_HELP = [
   ["The dot", "Top right. Green: the latest reply has a valid state. Yellow: the block is broken (tap for details). Grey: no block."],
-  ["Tabs", "Party, Bonds, Timers, Items, Skills, Passive, Mastery, Quest, Environment and Log. Pick a character from the name dropdown to see their tabs."],
+  ["Tabs", "Party, Bonds, Timers, Items, Skills, Passive, Mastery, Quest, Environment, Log, Lore and Notes. Pick a character from the name dropdown to see their tabs. When the panel is wide enough, the tab row centres itself."],
+  ["Lore", "Which lorebook entries went into the latest reply, and why: Chat (a keyword in the recent messages), Recursion (a keyword in another entry's text), Always, Sticky (with how many more messages it stays on), Card, Vector, or Other. It fills in as soon as you send. Chain shows which entry set off which; By book groups them by lorebook; Both shows the chain with each entry's book. Tap an entry for its keywords (the one that matched is bold, secondary keywords dashed), where its secondary keyword was, Go to buttons that jump to the message with a keyword, Show full text and Open in lorebook. Matched but left out lists entries cut by the token budget or a probability roll. Only the latest reply is kept."],
+  ["Lore: Why Other?", "For an entry the HUD can't explain, Why Other? shows what it checked when you sent: where each keyword was or wasn't found (scanned messages, older ones, other entries, the card), near misses, the secondary keywords, the scan depth and the entry's settings, with the likeliest reason. Copy it to share it. Report (in full screen; in Lore & Notes only, the footer button) does the same for the whole reply."],
+  ["Lore: full screen", "The corner button next to the arrows opens Lore across the whole screen; ✕ or Esc closes it. The search box (and, full screen, all the controls) stays at the top as you scroll; the round buttons jump to the top or bottom."],
+  ["Lore tab", "Settings, on by default. Turn it off and the Lore tab goes away and the HUD does no lorebook work when you send. Using the HUD never closes SillyTavern's open drawers, so the lorebook editor stays open while you use Lore."],
+  ["Lore & Notes only", "Settings, top. For bots that aren't RPGs: turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs. Turn it off to get everything back."],
+  ["Notes", "Your own notes, never sent to the AI. This chat keeps them in the chat itself (clearing your cache won't lose them); All chats keeps them for every chat. Select text in the chat (an NPC's description, say), then + New or + Selected text to start a note with it."],
   ["Editing lists", "In Items, Skills and Passive, tap any icon to edit that list: change text, ✕ to delete, ▲▼ to reorder, + Add. Mastery and Quest have a ✎ button instead."],
   ["Meters", "Tap a meter's name (in the System skin, its icon) to edit that character's meters, or + meter when they have none: rename, change values, pick a colour (↺ goes back to automatic), reorder, add or remove. Save writes them to the latest reply; after a rename, a removal or a new maximum it asks whether to make the same change in earlier replies too, as many as Edits Rewrite Past Replies is set to."],
   ["Your own icons", "In the list editor, tap a row's icon to pick a different one (Auto goes back to guessing from the name), then Save. It sticks to that name in every chat and on your other devices; a blue dot marks it in the editor."],
@@ -11937,6 +11943,13 @@ const CLASSIC_HELP = [
   ["Add Weekdays", "If a new reply's Time: has no weekday, one is written in. Tap the toast to undo. Edit state also has a Weekday choice: Auto, a specific day, or None."],
   ["Fix Weekdays", "If the AI writes a weekday in Time: that doesn't match the date, it's corrected. Tap the toast to undo."],
   ["Scan (↻)", "Re-reads the latest reply and writes the state back into it."],
+  ["Panel size", "Drag the panel's left edge for width, the bottom edge for height (the list box grows), or the bottom-left corner for both, as far as the screen allows. Dragging the width snaps to where all the tabs fit; Settings has Fit width to tabs and Reset size."],
+  ["Text size", "Settings → Appearance: type any size from 50% to 250%, or turn on Auto-size text with the panel so text grows and shrinks gently with the panel's width."],
+  ["Minimized tab", "Slide the minimized tab up and down the edge of the screen; it stays where you leave it, and tapping still opens the HUD. Settings can lock it or put it back."],
+  ["Status in the corner", "Settings → Appearance, off by default: your current statuses, buffs, debuffs and timers as small icons in the top-left corner. Tap them to show names and time left. Another option keeps them there while the HUD is minimized."],
+  ["Auto-add bonds", "Settings. A character with a Bond value in the latest reply joins the ledger by itself, and stays after leaving the scene. Older replies don't add anyone."],
+  ["Block removed bonds", "Settings, on by default. A bond you remove is blocked from coming back until you unblock it (Unblock all, or one by one under the blocked names). Off, it's only gone until a newer reply gives them a bond again. Remove them from earlier replies takes blocked names out of older Bonds lists too."],
+  ["Transfer settings", "Settings: copy every HUD setting as one code (or save it as a file), then paste or open it elsewhere, or after clearing your cache, to get the same HUD back. Uploaded background pictures and this device's chat data can go along too."],
 ];
 
 const SYS_HELP = [
@@ -11944,6 +11957,8 @@ const SYS_HELP = [
   ["Gray Fog", "A second look for this panel: charcoal fog, a silver frame, gothic lettering, silver and violet bars. Pick it under Skin; everything works the same as in System."],
   ["System window", "The panel shows the selected character. Tap the big name (or NAME, with the clock) to switch character. The frame turns red for enemies and purple for vehicles."],
   ["Big slot", "Settings → Big slot: the character's name, or an analog clock of the in-world time: the glowing one, a pocket watch, or a storybook clock with Roman numerals, a bow and a little top hat, in its own pale blue or in the System window's glow."],
+  ["Meter icons", "Each meter gets an icon from its name (a brain for sanity, a fork and knife for hunger, a bolt for energy and so on) and an automatic colour. Tap a meter's icon to edit; you can pick another icon or colour there."],
+  ["Gray Fog: minimizing", "Settings → When minimized: the floating round button (drag it anywhere) or a side tab, both with the turning star. Fold animation folds the panel into it and unfolds it again; the speed is adjustable, or turn it off."],
   ["Notifications", "Settings → Notifications: a System popup when a reply gives you items, skills, passives, coin or a status, adds quests, timers or party members, or brings in enemies. Tap one to dismiss it. Your own edits never trigger them."],
 ];
 
@@ -12250,6 +12265,14 @@ function saoHelpPanel() {
           "On, a character with a Bond value in the latest reply joins the ledger by itself, and stays after leaving the scene. Older replies don't add anyone. Off, only bonds the model writes into |Bonds:| are kept.")
       + item("Block removed bonds",
           "On, a bond you remove is blocked from coming back until you unblock it. Off, it's gone only until a newer reply gives that character a bond again (or lists them in |Bonds:|).")
+      + item("Lore",
+          "The Lore button shows which lorebook entries went into the latest reply and why: Chat, Recursion (set off by another entry's text), Always, Sticky (with how many more messages), Card, Vector or Other. Chain shows which entry set off which, By book groups them, Both does both. Tap an entry for its keywords, where its secondary keyword was, Go to buttons for the messages, Show full text and Open in lorebook; Why Other? explains the ones the HUD can't, and Report copies the whole reply. Only the latest reply is kept.")
+      + item("Lore tab",
+          "On by default. Off, the Lore button goes away and the HUD does no lorebook work when you send. Using the HUD never closes SillyTavern's open drawers, so the lorebook editor stays open.")
+      + item("Lore &amp; Notes only",
+          "For bots that aren't RPGs: no state is read, nothing is added to the prompt, the bars and clock go away, and only Lore, Notes and Settings stay.")
+      + item("Notes",
+          "Your own notes, never sent to the AI. This chat keeps them in the chat itself; All chats keeps them everywhere. Select text in the chat first to start a note with it.")
       + item("Unblock",
           "Each blocked bond in this chat is listed; unblock one by name, or all at once. An unblocked name comes back if the story still has them.")
       + `</dl>
