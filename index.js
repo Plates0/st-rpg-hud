@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.11";
+const HUD_BUILD = "2026-11-28.12";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7912,16 +7912,6 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
     from.sort((x, y) => (out.get(y).loop ?? 1) - (out.get(x).loop ?? 1));
     r.how = "rec"; r.key = key; r.from = from;
     if (r.loop === null) r.loop = Math.max(...from.map((f) => out.get(f).loop ?? 1)) + 1;
-    // where its secondary keyword was, when it has them (often a different entry, or the chat)
-    const c = loreCompile(e);
-    if (e.selective && c.sec.length && (e.selectiveLogic ?? 0) % 3 === 0) {
-      const secKeys = (e.keysecondary || []).map(loreSub).filter(Boolean);
-      const base = loreBase(e, gDepth);
-      outer: for (let i = 0; i < c.sec.length; i++) {
-        if (c.sec[i](base)) { r.secAt = `"${secKeys[i]}" in the chat`; break; }
-        for (const s of cands) { if (loreId(s) !== r.id && c.sec[i](text.get(loreId(s)))) { r.secAt = `"${secKeys[i]}" in ${loreTitle(s)}`; break outer; } }
-      }
-    }
     return true;
   };
   // With SillyTavern's steps, each entry only needs a look at the steps before its own.
@@ -7957,7 +7947,38 @@ function loreAnalyseRun(entries, scan, stickyLeft) {
     r.how = e.vectorized ? "vector" : "ext";
     try { r.diag = loreDiagnose(e, r, entries, gDepth); } catch (err) { r.diag = { notes: [`Couldn't check: ${err?.message || err}`] }; }
   });
+  // Which secondary keywords let each entry in, and where they were: the
+  // chat (with Author's Note and the card fields it scans) or, in recursion,
+  // the text of an entry from an earlier step.
+  entries.forEach((e) => {
+    const r = out.get(loreId(e));
+    if (!e.selective || !Array.isArray(e.keysecondary) || !["chat", "rec", "card"].includes(r.how)) return;
+    try { Object.assign(r, loreSecInfo(e, r, entries.filter((s) => loreId(s) !== r.id && !s.preventRecursion
+      && (out.get(loreId(s)).loop ?? 1) < (r.loop ?? (r.how === "rec" ? 2 : 1))), text, gDepth)); } catch {}
+  });
   return [...out.values()];
+}
+function loreSecInfo(e, r, sources, text, gDepth) {
+  const keys = e.keysecondary.map(loreSub).filter(Boolean);
+  if (!keys.length) return {};
+  const c = loreCompile(e);
+  const logic = e.selectiveLogic ?? 0;
+  const base = loreBase(e, gDepth);
+  const where = keys.map((k, i) => {
+    const t = c.sec[i];
+    if (!t) return null;
+    if (t(base)) return "the chat";
+    const s = sources.find((x) => t(text.get(loreId(x)) ?? String(x.content ?? "")));
+    return s ? loreTitle(s) : null;
+  });
+  const hits = keys.map((k, i) => (where[i] ? { k, at: where[i] } : null)).filter(Boolean);
+  const out = { secLogic: LORE_LOGIC[logic] || "AND ANY", secHits: hits };
+  // NOT ANY / NOT ALL pass on what's missing
+  if (logic === 1 || logic === 2) out.secMiss = keys.filter((k, i) => !where[i]);
+  const first = hits[0];
+  if (logic === 0 || logic === 3) out.secAt = first ? `"${first.k}" in ${first.at}` : "";
+  else out.secAt = logic === 2 ? `none of ${keys.map((k) => `"${k}"`).join(", ")}` : out.secMiss.length ? `"${out.secMiss[0]}" missing` : "";
+  return out;
 }
 
 // Everything the HUD checked for an entry it couldn't explain, recorded at the
@@ -8074,7 +8095,8 @@ function loreReportText(rec, onlyId = null) {
   const byId = new Map(rec.entries.map((r) => [r.id, r]));
   rec.entries.filter((r) => !onlyId || r.id === onlyId).forEach((r) => {
     const how = (LORE_HOW[r.how] || LORE_HOW.ext).tag;
-    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${r.secAt ? ` · secondary ${r.secAt}` : ""}` : r.how === "chat" ? `"${r.key}" in the chat`
+    const sec2 = r.secAt ? ` · secondary (${r.secLogic || "AND ANY"}) ${r.secAt}` : "";
+    const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${sec2}` : r.how === "chat" ? `"${r.key}" in the chat${sec2}`
       : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
     L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
     if (r.diag) {
@@ -8263,13 +8285,16 @@ function loreReason(r, byId, books = false) {
     const more = r.from.length > 1 ? ` (+${r.from.length - 1})` : "";
     // in the Both view, say so when the chain crosses into another book
     const cross = books && src && src.w !== r.w ? ` <i>(${escHtml(src.w)})</i>` : "";
-    return `from <b>${escHtml(src ? src.title : "another entry")}</b>${cross}${more} · “${escHtml(r.key)}”`;
+    return `from <b>${escHtml(src ? src.title : "another entry")}</b>${cross}${more} · “${escHtml(r.key)}”${loreSecShort(r)}`;
   }
-  if (r.how === "chat") return `“${escHtml(r.key)}” in the chat`;
-  if (r.how === "card") return `“${escHtml(r.key)}” in ${escHtml(r.where || "the card")}`;
+  if (r.how === "chat") return `“${escHtml(r.key)}”${loreSecShort(r)} in the chat`;
+  if (r.how === "card") return `“${escHtml(r.key)}”${loreSecShort(r)} in ${escHtml(r.where || "the card")}`;
   if (r.how === "sticky") return r.stk == null ? "Still active from an earlier message" : `Still active from an earlier message · ${loreLeft(r.stk)}`;
   return escHtml(LORE_HOW[r.how]?.tip || "");
 }
+// the secondary keyword that let it in, after the main one: “deck” + “shop”
+const loreSecShort = (r) => (r.secLogic === "AND ANY" || r.secLogic === "AND ALL") && r.secHits?.length
+  ? ` + “${escHtml(r.secHits[0].k)}”${r.secHits.length > 1 && r.secLogic === "AND ALL" ? ` +${r.secHits.length - 1}` : ""}` : "";
 const loreLeft = (n) => n > 0 ? `${n} more message${n === 1 ? "" : "s"}` : "ends after this one";
 function loreTags(r) {
   const how = LORE_HOW[r.how] || LORE_HOW.ext;
@@ -8288,7 +8313,8 @@ function loreRow(r, byId, kids, depth, bookColor = null) {
   const how = LORE_HOW[r.how] || LORE_HOW.ext;
   const set = kids.get(r.id) || [];
   const keyList = (r.keys || []).map((k) => `<span class="k${k === r.key ? " hit" : ""}">${escHtml(k)}</span>`).join("");
-  const secList = (r.sec || []).map((k) => `<span class="k sec">${escHtml(k)}</span>`).join("");
+  const secHit = new Set((r.secHits || []).map((h) => h.k));
+  const secList = (r.sec || []).map((k) => `<span class="k sec${secHit.has(k) && (r.secLogic === "AND ANY" || r.secLogic === "AND ALL") ? " hit" : ""}">${escHtml(k)}</span>`).join("");
   const alsoFrom = r.from.length > 1 ? `<div class="m">Also in: ${r.from.slice(1).map((f) => escHtml(byId.get(f)?.title || f)).join(", ")}</div>` : "";
   const set_ = set.length ? `<div class="m">Set off: ${set.map((c) => escHtml(c.title)).join(", ")}</div>` : "";
   const hay = `${r.title}\n${r.w}\n${(r.keys || []).join(" ")}`.toLowerCase();
@@ -8300,7 +8326,11 @@ function loreRow(r, byId, kids, depth, bookColor = null) {
       ${keyList || secList ? `<div class="keys">${keyList}${secList}</div>` : ""}
       ${alsoFrom}${set_}
       ${r.text ? `<div class="x">${escHtml(r.text)}${r.len > r.text.length ? "…" : ""}</div>` : ""}
-      ${r.secAt ? `<div class="m">Secondary keyword: ${escHtml(r.secAt)}</div>` : ""}
+      ${r.secLogic ? `<div class="m">Secondary (${escHtml(r.secLogic)}): ${escHtml(
+        r.secLogic === "AND ANY" || r.secLogic === "AND ALL"
+          ? ((r.secHits || []).map((h) => `"${h.k}" in ${h.at}`).join(", ") || "none found")
+          : r.secLogic === "NOT ANY" ? "none of them was there"
+          : (r.secMiss?.length ? `${r.secMiss.map((k) => `"${k}"`).join(", ")} ${r.secMiss.length === 1 ? "wasn't" : "weren't"} there` : "all were there"))}</div>` : r.secAt ? `<div class="m">Secondary keyword: ${escHtml(r.secAt)}</div>` : ""}
       ${r.diag ? `<div class="m">${escHtml(r.diag.notes?.[0] || "")}</div>` : ""}
       <div class="rpg-lore-acts">
         ${r.how === "ext" || r.how === "vector" ? `<button class="rpg-lore-why" data-id="${escAttr(r.id)}">Why ${r.how === "vector" ? "Vector" : "Other"}?</button>` : ""}
@@ -8559,6 +8589,7 @@ const LORE_CSS = `
 .rpg-lore .k{border:1px solid rgba(127,127,127,.45); border-radius:2px; padding:0 4px; font-size:.9em}
 .rpg-lore .k.hit{border-color:currentColor; font-weight:bold}
 .rpg-lore .k.sec{border-style:dashed; opacity:.75}
+.rpg-lore .k.sec.hit{opacity:1}
 .rpg-lore .x{white-space:pre-wrap; opacity:.85; background:rgba(0,0,0,.2); border-radius:3px; padding:4px 6px; max-height:180px; overflow:auto}
 .rpg-lore-full{align-self:flex-start; background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
 .rpg-lore-skip > summary{cursor:pointer; opacity:.75; font-size:.9em; margin-top:4px}
@@ -11572,7 +11603,7 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.11", items: [
+  { build: "2026-11-28.12", items: [
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
