@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.10";
+const HUD_BUILD = "2026-11-28.11";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -8257,11 +8257,13 @@ function loreRecLabel(r) {
   if (r.mes === null || r.mes === undefined) return `${r.bg === "impersonate" ? "Impersonate" : r.bg === "quiet" ? "Background generation" : r.bg === "stopped" ? "No reply (stopped or failed)" : "Generation"} · ${when}`;
   return `Message #${r.mes}${r.swipe ? ` · swipe ${r.swipe + 1}` : ""} · ${when}`;
 }
-function loreReason(r, byId) {
+function loreReason(r, byId, books = false) {
   if (r.how === "rec") {
     const src = byId.get(r.from[0]);
     const more = r.from.length > 1 ? ` (+${r.from.length - 1})` : "";
-    return `from <b>${escHtml(src ? src.title : "another entry")}</b>${more} · “${escHtml(r.key)}”`;
+    // in the Both view, say so when the chain crosses into another book
+    const cross = books && src && src.w !== r.w ? ` <i>(${escHtml(src.w)})</i>` : "";
+    return `from <b>${escHtml(src ? src.title : "another entry")}</b>${cross}${more} · “${escHtml(r.key)}”`;
   }
   if (r.how === "chat") return `“${escHtml(r.key)}” in the chat`;
   if (r.how === "card") return `“${escHtml(r.key)}” in ${escHtml(r.where || "the card")}`;
@@ -8279,7 +8281,10 @@ function loreTags(r) {
     ? `<span class="tag sticky" title="${escAttr(`Sticky: stays on for ${loreLeft(r.stk)}`)}">Sticky · ${r.stk}</span>` : "";
   return `<span class="tags">${main}${also}</span>`;
 }
-function loreRow(r, byId, kids, depth) {
+// Each lorebook gets a colour in the Both view, so a chain that crosses books
+// shows where every entry lives.
+const LORE_BOOK_COLORS = ["#64b5f6", "#ffb74d", "#81c784", "#e57373", "#ba68c8", "#4dd0e1", "#f06292", "#d4e157", "#a1887f", "#90a4ae"];
+function loreRow(r, byId, kids, depth, bookColor = null) {
   const how = LORE_HOW[r.how] || LORE_HOW.ext;
   const set = kids.get(r.id) || [];
   const keyList = (r.keys || []).map((k) => `<span class="k${k === r.key ? " hit" : ""}">${escHtml(k)}</span>`).join("");
@@ -8287,8 +8292,8 @@ function loreRow(r, byId, kids, depth) {
   const alsoFrom = r.from.length > 1 ? `<div class="m">Also in: ${r.from.slice(1).map((f) => escHtml(byId.get(f)?.title || f)).join(", ")}</div>` : "";
   const set_ = set.length ? `<div class="m">Set off: ${set.map((c) => escHtml(c.title)).join(", ")}</div>` : "";
   const hay = `${r.title}\n${r.w}\n${(r.keys || []).join(" ")}`.toLowerCase();
-  return `<details class="rpg-lore-row${depth ? " kid" : ""}" data-text="${escAttr(hay)}" style="--d:${depth}">
-    <summary>${loreTags(r)}<span class="t">${escHtml(r.title)}</span><span class="why">${loreReason(r, byId)}</span></summary>
+  return `<details class="rpg-lore-row${depth ? " kid" : ""}${bookColor ? " bk" : ""}" data-text="${escAttr(hay)}" style="--d:${depth}${bookColor ? `; --bk:${bookColor}` : ""}">
+    <summary>${loreTags(r)}<span class="t">${escHtml(r.title)}${bookColor ? `<span class="bkn">${escHtml(r.w)}</span>` : ""}</span><span class="why">${loreReason(r, byId, !!bookColor)}</span></summary>
     <div class="rpg-lore-more">
       <div class="m">${escHtml(r.w || "")} · entry ${escHtml(String(r.uid))}${r.loop ? ` · step ${r.loop}` : ""}${r.norec ? " · its text doesn't trigger others" : ""}</div>
       ${r.stk != null ? `<div class="m">Sticky${r.stkN ? ` (${r.stkN} message${r.stkN === 1 ? "" : "s"})` : ""}: ${r.how === "sticky" ? "stays on for" : "now stays on for"} ${loreLeft(r.stk)}</div>` : ""}
@@ -8327,17 +8332,22 @@ function loreHtml(inFull = false) {
     ? `${rec.entries.length} entr${rec.entries.length === 1 ? "y" : "ies"} · ${books.length} book${books.length === 1 ? "" : "s"}${recCount ? ` · ${recCount} by recursion` : ""}`
     : "No lorebook entries went into this one.";
   let body = "";
-  if (loreView === "chain") {
+  if (loreView === "chain" || loreView === "both") {
+    const both = loreView === "both";
+    const colorOf = new Map(books.map((w, i) => [w, LORE_BOOK_COLORS[i % LORE_BOOK_COLORS.length]]));
     const seen = new Set();
     const walk = (r, d) => {
       if (seen.has(r.id)) return "";
       seen.add(r.id);
-      return loreRow(r, byId, kids, Math.min(d, 6)) + (kids.get(r.id) || []).map((c) => walk(c, d + 1)).join("");
+      return loreRow(r, byId, kids, Math.min(d, 6), both ? colorOf.get(r.w) : null) + (kids.get(r.id) || []).map((c) => walk(c, d + 1)).join("");
     };
     const roots = rec.entries.filter((r) => !(r.how === "rec" && byId.has(r.from[0])));
     const order = ["chat", "card", "const", "sticky", "forced", "vector", "ext", "rec"];
-    roots.sort((a, b) => order.indexOf(a.how) - order.indexOf(b.how));
-    body = roots.map((r) => walk(r, 0)).join("") + rec.entries.filter((r) => !seen.has(r.id)).map((r) => loreRow(r, byId, kids, 0)).join("");
+    // Both: chains that start in the same book sit together, books in order
+    roots.sort((a, b) => (both ? books.indexOf(a.w) - books.indexOf(b.w) : 0) || order.indexOf(a.how) - order.indexOf(b.how));
+    const legend = both && books.length ? `<div class="rpg-lore-legend">${books.map((w) =>
+      `<span class="lg" style="--bk:${colorOf.get(w)}"><i></i>${escHtml(w)} <b>${rec.entries.filter((r) => r.w === w).length}</b></span>`).join("")}</div>` : "";
+    body = legend + roots.map((r) => walk(r, 0)).join("") + rec.entries.filter((r) => !seen.has(r.id)).map((r) => loreRow(r, byId, kids, 0, both ? colorOf.get(r.w) : null)).join("");
   } else {
     body = books.map((w) => `<div class="rpg-lore-book">${escHtml(w)}</div>` +
       rec.entries.filter((r) => r.w === w).map((r) => loreRow(r, byId, kids, 0)).join("")).join("");
@@ -8358,7 +8368,7 @@ function loreHtml(inFull = false) {
     </div>
     <div class="rpg-notes-row top">
       <span class="rpg-notes-seg">
-        <button data-lore-view="chain" class="${loreView === "chain" ? "on" : ""}">Chain</button><button data-lore-view="books" class="${loreView === "books" ? "on" : ""}">By book</button>
+        <button data-lore-view="chain" class="${loreView === "chain" ? "on" : ""}">Chain</button><button data-lore-view="both" class="${loreView === "both" ? "on" : ""}" title="The chain, with each entry's lorebook shown">Both</button><button data-lore-view="books" class="${loreView === "books" ? "on" : ""}">By book</button>
       </span>
       <span class="rpg-lore-acts2">
         ${inFull || (uiSettings.loreOnly && (uiSettings.skin || "classic") === "sao") ? `<button id="rpg-lore-report" title="Every entry and why it got in, to copy">Report</button>` : ""}
@@ -8525,6 +8535,16 @@ const LORE_CSS = `
 .rpg-lore-book{font-weight:bold; opacity:.8; margin:4px 0 0; font-size:.9em; letter-spacing:.03em}
 .rpg-lore-row{margin-left:calc(var(--d, 0) * 12px); border:1px solid rgba(127,127,127,.3); border-radius:3px; background:rgba(127,127,127,.07); position:relative}
 .rpg-lore-row.kid{border-left:2px solid rgba(170,140,230,.6)}
+/* Both: a stripe in the book's colour, and the book's name by the title */
+.rpg-lore-row.bk{box-shadow:inset 3px 0 0 var(--bk)}
+.rpg-lore-row.bk > summary{padding-left:9px}
+.rpg-lore-row .bkn{margin-left:6px; font-weight:normal; font-size:.78em; color:var(--bk); opacity:.95; white-space:nowrap}
+.rpg-lore-row .why i{font-style:normal; opacity:.8}
+.rpg-lore-legend{display:flex; flex-wrap:wrap; gap:4px 10px; font-size:.85em; margin:0 0 2px}
+.rpg-lore-legend .lg{display:inline-flex; align-items:center; gap:4px; opacity:.9}
+.rpg-lore-legend .lg i{width:9px; height:9px; border-radius:2px; background:var(--bk); display:inline-block}
+.rpg-lore-legend .lg b{opacity:.65; font-weight:normal}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-row .bkn{filter:brightness(.62) saturate(1.3)}
 .rpg-lore-row > summary{list-style:none; cursor:pointer; display:grid; grid-template-columns:auto 1fr; gap:1px 6px; align-items:center; padding:4px 6px}
 .rpg-lore-row > summary::-webkit-details-marker{display:none}
 .rpg-lore-row .t{font-weight:bold; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
@@ -11552,7 +11572,8 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.10", items: [
+  { build: "2026-11-28.11", items: [
+    "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
