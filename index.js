@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.8";
+const HUD_BUILD = "2026-11-28.9";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -11537,7 +11537,8 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.8", items: [
+  { build: "2026-11-28.9", items: [
+    "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
     "Lore: entries show up as soon as you send, before the reply arrives. A full-screen button opens the Lore view across the whole screen, and Open in lorebook takes you to an entry in SillyTavern's lorebook editor. Sticky entries show how many more messages they stay on for, the search box (and full screen, all the controls) stays at the top while you scroll, and jump buttons take you to the top or bottom.",
     "Faster, most of all in long chats and on phones and tablets: the HUD no longer re-styles the whole page (chat included) every time it redraws, a new reply is read and drawn once instead of several times, background pictures are handed to the browser once instead of on every redraw, the Log only works out the turns it shows, and SAO's bars are measured once per redraw. Nothing looks different.",
@@ -14251,6 +14252,18 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
 if (event_types?.CHAT_CHANGED) {
   eventSource.on(event_types.CHAT_CHANGED, () => { replyReceivedAt = 0; notagWatch = null; });
 }
+
+// SillyTavern closes any open drawer (the lorebook editor, the character list,
+// settings) when you press anywhere outside it. Presses on the HUD stop here,
+// so using the HUD (minimizing, the Lore tab, Open in lorebook) leaves them open.
+const HUD_ROOTS = "#rpg-hud-container, #rpg-lore-full, #rpg-transfer, #rpg-status-corner";
+function keepDrawersOpen() {
+  if (!document.body) { document.addEventListener("DOMContentLoaded", keepDrawersOpen, { once: true }); return; }
+  ["mousedown", "touchstart"].forEach((type) => document.body.addEventListener(type, (e) => {
+    if (e.target?.closest?.(HUD_ROOTS)) e.stopPropagation();
+  }, { passive: true }));
+}
+keepDrawersOpen();
 
 // --- 8. BOOT ---
 jQuery(() => {
