@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.18";
+const HUD_BUILD = "2026-11-28.20";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -572,6 +572,7 @@ const defaultUiSettings = {
   minLock: false,         // the minimized tab / button can't be moved
   meterIcons: {},         // System and Gray Fog: icons chosen for meters, by meter name (like meterColors)
   loreTrack: true,        // the Lore tab: record which lorebook entries go into each reply
+  loreBadge: true,        // the number of entries under the minimized button; tap it for Lore
   loreOnly: false,        // Lore & Notes only: no RPG state, no prompt changes, just the Lore and Notes tabs
   statusCorner: false,    // Classic / System / Gray Fog: your current statuses and timers in the top-left corner
   statusCornerMin: false, // ...and keep them there while the HUD is minimized
@@ -4451,6 +4452,10 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
             <span title="Records which lorebook entries go into each reply and why. Turn it off when you don't need it: the HUD then does no lorebook work when you send.">Lore tab</span>
             <input type="checkbox" id="rpg-settings-loretrack" ${loreEnabled() ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
           </div>
+          <div style="display:${loreEnabled() ? "flex" : "none"}; align-items:center; justify-content:space-between; gap:8px; margin:-${LO ? "2" : "8"}px 0 ${LO ? "6" : "12"}px; padding:4px 8px 4px 20px;">
+            <span style="font-size:0.85em; color:#ccc;" title="How many lorebook entries this turn brought in, shown faintly under the minimized button. Tap the number to open the Lore tab.">Entry count when minimized</span>
+            <input type="checkbox" id="rpg-settings-lorebadge" ${uiSettings.loreBadge !== false ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
+          </div>
           ${LO ? `<div style="font-size:0.72em; color:#888; margin-bottom:12px; line-height:1.3;">RPG features are off: replies aren't read, nothing is added to the prompt, and only Lore and Notes are shown. Turn this off to get everything back.</div>` : ""}
           <div${LO ? ' style="display:none"' : ""}>
           <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Actions</div>
@@ -5068,6 +5073,8 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
 	    uiSettings.minTabY = null; uiSettings.fogOrbPos = null; saveUiSettings(); renderRPG();
 	    if (window.toastr) hudToast.success("The minimized tab is back in its usual spot.");
 	  };
+	  const lbEl = document.getElementById("rpg-settings-lorebadge");
+	  if (lbEl) { lbEl.onclick = (e) => e.stopPropagation(); lbEl.onchange = () => { uiSettings.loreBadge = lbEl.checked; saveUiSettings(); renderRPG(); }; }
 	  const ltEl = document.getElementById("rpg-settings-loretrack");
 	  if (ltEl) { ltEl.onclick = (e) => e.stopPropagation(); ltEl.onchange = () => setLoreTrack(ltEl.checked); }
 	  const loEl = document.getElementById("rpg-settings-loreonly");
@@ -5655,12 +5662,14 @@ function renderRPG() {
     const o = renderSaoSkin();
     try { renderStatusCorner(); } catch {}
     try { renderLoreFull(); } catch (e) { console.warn("RPG HUD: lore full screen failed", e); }
+    try { renderLoreBadge(); } catch {}
     return o;
   }
   const out = renderClassicSkin();
   try { fitHudToScreen(); } catch (e) { console.warn("RPG HUD: fit to screen failed", e); }
   try { renderStatusCorner(); } catch (e) { console.warn("RPG HUD: status corner failed", e); }
   try { renderLoreFull(); } catch (e) { console.warn("RPG HUD: lore full screen failed", e); }
+  try { renderLoreBadge(); } catch {}
   return out;
 }
 
@@ -8226,6 +8235,7 @@ loreOn("GENERATION_STARTED", (type, opts, dryRun) => {
   if (dryRun) return;
   loreGen = { type: String(type || "normal"), t: Date.now() };
   loreScan = null;
+  if (loreGen.type !== "quiet") { try { renderLoreBadge(); } catch {} }   // the old count goes until this turn's comes in
 });
 loreOn("WORLDINFO_SCAN_DONE", (args) => {
   const loop = Number(args?.state?.loopCount) || 1;
@@ -8315,7 +8325,10 @@ function loreDiagLater(rec, job) {
   };
   idle(step, { timeout: 1500 });
 }
-function loreRefresh() { if (activeTab === "lore" || saoPanel === "lore" || loreFull) { try { renderRPG(); } catch {} } }
+function loreRefresh() {
+  if (activeTab === "lore" || saoPanel === "lore" || loreFull) { try { renderRPG(); } catch {} }
+  else { try { renderLoreBadge(); } catch {} }
+}
 // a reply arrived: the scan before it was for this reply
 loreOn("MESSAGE_RECEIVED", (mesId, type) => loreAttach(mesId));
 function loreAttach(mesId, tries = 0) {
@@ -8601,6 +8614,87 @@ function loreGoToMessage(idx) {
   el.scrollIntoView({ behavior: "smooth", block: "center" });
   el.classList.add("rpg-lore-flash");
   setTimeout(() => el.classList.remove("rpg-lore-flash"), 1800);
+}
+
+// ---- the count under the minimized button ----
+// How many lorebook entries this turn brought in, shown faintly under the
+// minimized button or tab; tap it to open the HUD on the Lore tab.
+function loreBadgeCount() {
+  if (!loreEnabled() || uiSettings.loreBadge === false) return 0;
+  if (loreGen && loreGen.type !== "quiet" && !loreGen.recId) return 0;    // sent, not scanned yet
+  const recs = loreRecords();
+  const rec = recs.find((r) => !loreIsBg(r));
+  return rec ? rec.entries.length : 0;
+}
+function loreBadgeAnchor() {
+  const sao = (uiSettings.skin || "classic") === "sao";
+  if (sao) return saoMin ? document.getElementById("rpg-sao-min") : null;
+  if (!isMinimized || fogFolding) return null;
+  const c = document.getElementById("rpg-hud-container");
+  return c ? (c.querySelector(".fog-orb, .fog-tab") || c) : null;
+}
+function renderLoreBadge() {
+  let el = document.getElementById("rpg-lore-badge");
+  const anchor = loreBadgeAnchor();
+  const n = anchor ? loreBadgeCount() : 0;
+  if (!n) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement("button");
+    el.id = "rpg-lore-badge";
+    el.addEventListener("click", (e) => { e.stopPropagation(); openLoreFromBadge(); });
+    document.body.appendChild(el);
+    loreBadgeStyle();
+  }
+  const kind = (uiSettings.skin || "classic") === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic";
+  el.className = kind;
+  el.textContent = String(n);
+  el.title = `${n} lorebook entr${n === 1 ? "y" : "ies"} this turn: tap for the Lore tab`;
+  placeLoreBadge();
+  setTimeout(() => { try { placeLoreBadge(); } catch {} }, 450);   // after the button's own entrance animation
+}
+function placeLoreBadge() {
+  const el = document.getElementById("rpg-lore-badge"), anchor = loreBadgeAnchor();
+  if (!el) return;
+  if (!anchor) { el.remove(); return; }
+  const r = anchor.getBoundingClientRect(), b = el.getBoundingClientRect();
+  const vw = window.innerWidth, vh = window.innerHeight;
+  // Gray Fog's round button has a ring and glow past its edge: leave room for it
+  const gap = anchor.classList?.contains("fog-orb") ? 10 : 4;
+  let x = r.left + r.width / 2 - b.width / 2, y = r.bottom + gap;
+  if (y + b.height > vh - 4) y = r.top - b.height - gap;                // no room below: above it
+  x = Math.max(4, Math.min(vw - b.width - 4, x));
+  el.style.left = `${Math.round(x)}px`; el.style.top = `${Math.round(y)}px`;
+}
+function openLoreFromBadge() {
+  if ((uiSettings.skin || "classic") === "sao") {
+    saoMin = false; saoPanel = "lore";
+    try { saoAnim("restore", 560); } catch {}
+    renderRPG();
+    return;
+  }
+  activeTab = "lore"; isSettingsOpen = false; classicInfo = null;
+  if (isMinimized) toggleMinimize(); else renderRPG();
+}
+// follow the button while it's dragged or the screen changes
+let loreBadgeRaf = 0;
+const loreBadgeFollow = () => { if (loreBadgeRaf || !document.getElementById("rpg-lore-badge")) return; loreBadgeRaf = requestAnimationFrame(() => { loreBadgeRaf = 0; try { placeLoreBadge(); } catch {} }); };
+["pointermove", "pointerup", "touchmove", "touchend"].forEach((t) => document.addEventListener(t, loreBadgeFollow, { passive: true }));
+window.addEventListener("resize", loreBadgeFollow);
+function loreBadgeStyle() {
+  if (document.getElementById("rpg-lore-badge-css")) return;
+  const st = document.createElement("style");
+  st.id = "rpg-lore-badge-css";
+  st.textContent = `
+#rpg-lore-badge{position:fixed; z-index:99999; min-width:18px; height:17px; padding:0 5px; box-sizing:border-box; border-radius:9px;
+  font:600 11px/15px system-ui, -apple-system, sans-serif; text-align:center; cursor:pointer; opacity:.6; transition:opacity .2s;
+  -webkit-tap-highlight-color:transparent; touch-action:manipulation; user-select:none}
+#rpg-lore-badge:hover, #rpg-lore-badge:focus-visible{opacity:1}
+#rpg-lore-badge.classic{background:rgba(0,0,0,.7); color:#C0A040; border:1px solid rgba(192,160,64,.7)}
+#rpg-lore-badge.system{background:rgba(4,10,20,.75); color:#8fd0ff; border:1px solid rgba(143,208,255,.55); box-shadow:0 0 6px rgba(90,170,255,.35)}
+#rpg-lore-badge.fog{background:rgba(24,24,29,.75); color:#d6d8e0; border:1px solid rgba(205,208,218,.45); font-family:Georgia, serif; font-weight:normal}
+#rpg-lore-badge.sao{background:rgba(255,255,255,.55); color:#3b3b3b; border:1px solid rgba(255,255,255,.75); box-shadow:0 1px 4px rgba(0,0,0,.3)}
+`;
+  document.head.appendChild(st);
 }
 
 // Open SillyTavern's lorebook editor at this entry: open the book, find the
@@ -11717,7 +11811,8 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.18", items: [
+  { build: "2026-11-28.20", items: [
+    "New option, Entry count when minimized (under Lore tab, on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in; tap it to open the HUD on the Lore tab.",
     "New option, Lore tab (top of Settings, on by default): turn it off and the Lore tab goes away and the HUD does no lorebook work at all when you send.",
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
@@ -11923,6 +12018,7 @@ const CLASSIC_HELP = [
   ["Lore", "Which lorebook entries went into the latest reply, and why: Chat (a keyword in the recent messages), Recursion (a keyword in another entry's text), Always, Sticky (with how many more messages it stays on), Card, Vector, or Other. It fills in as soon as you send. Chain shows which entry set off which; By book groups them by lorebook; Both shows the chain with each entry's book. Tap an entry for its keywords (the one that matched is bold, secondary keywords dashed), where its secondary keyword was, Go to buttons that jump to the message with a keyword, Show full text and Open in lorebook. Matched but left out lists entries cut by the token budget or a probability roll. Only the latest reply is kept."],
   ["Lore: Why Other?", "For an entry the HUD can't explain, Why Other? shows what it checked when you sent: where each keyword was or wasn't found (scanned messages, older ones, other entries, the card), near misses, the secondary keywords, the scan depth and the entry's settings, with the likeliest reason. Copy it to share it. Report (in full screen; in Lore & Notes only, the footer button) does the same for the whole reply."],
   ["Lore: full screen", "The corner button next to the arrows opens Lore across the whole screen; ✕ or Esc closes it. The search box (and, full screen, all the controls) stays at the top as you scroll; the round buttons jump to the top or bottom."],
+  ["Entry count", "Settings, under Lore tab (on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in. Tap the number to open the HUD on the Lore tab."],
   ["Lore tab", "Settings, on by default. Turn it off and the Lore tab goes away and the HUD does no lorebook work when you send. Using the HUD never closes SillyTavern's open drawers, so the lorebook editor stays open while you use Lore."],
   ["Lore & Notes only", "Settings, top. For bots that aren't RPGs: turns off everything to do with RPG state (reading replies, the status window, the prompt changes) and keeps just the Lore and Notes tabs. Turn it off to get everything back."],
   ["Notes", "Your own notes, never sent to the AI. This chat keeps them in the chat itself (clearing your cache won't lose them); All chats keeps them for every chat. Select text in the chat (an NPC's description, say), then + New or + Selected text to start a note with it."],
@@ -12267,6 +12363,8 @@ function saoHelpPanel() {
           "On, a bond you remove is blocked from coming back until you unblock it. Off, it's gone only until a newer reply gives that character a bond again (or lists them in |Bonds:|).")
       + item("Lore",
           "The Lore button shows which lorebook entries went into the latest reply and why: Chat, Recursion (set off by another entry's text), Always, Sticky (with how many more messages), Card, Vector or Other. Chain shows which entry set off which, By book groups them, Both does both. Tap an entry for its keywords, where its secondary keyword was, Go to buttons for the messages, Show full text and Open in lorebook; Why Other? explains the ones the HUD can't, and Report copies the whole reply. Only the latest reply is kept.")
+      + item("Entry count when minimised",
+          "While the HUD is minimised, a faint number under its button shows how many lorebook entries this turn brought in. Tap it to open the Lore panel.")
       + item("Lore tab",
           "On by default. Off, the Lore button goes away and the HUD does no lorebook work when you send. Using the HUD never closes SillyTavern's open drawers, so the lorebook editor stays open.")
       + item("Lore &amp; Notes only",
@@ -12298,6 +12396,7 @@ function saoSettingsHtml() {
   const rp = (html) => (uiSettings.loreOnly ? "" : html);   // RPG-only rows, hidden in Lore & Notes only
   return toggle("rpg-sao-sw-loreonly", "Lore & Notes only", !!uiSettings.loreOnly)
     + toggle("rpg-sao-sw-loretrack", "Lore tab", loreEnabled())
+    + (loreEnabled() ? toggle("rpg-sao-sw-lorebadge", "Entry count when minimised", uiSettings.loreBadge !== false) : "")
     + rp(row("rpg-sao-edit", "&#9998;", "Edit state"))
     + rp(row("rpg-sao-remove", "&#10007;", "Remove character"))
     + rp(row("rpg-sao-clear-npcs", "&#9634;", "Clear NPCs"))
@@ -12865,6 +12964,7 @@ function saoBind() {
   bind("rpg-error-close", () => { isErrorOpen = false; saoPanel = null; renderRPG(); });
   bind("rpg-sao-sw-loreonly", () => setLoreOnly(!uiSettings.loreOnly));
   bind("rpg-sao-sw-loretrack", () => setLoreTrack(!loreEnabled()));
+  bind("rpg-sao-sw-lorebadge", () => { uiSettings.loreBadge = uiSettings.loreBadge === false; saveUiSettings(); renderRPG(); });
   bind("rpg-sao-edit", openEditorFromSettings);
   bind("rpg-sao-remove", removeActiveCharacter);
   bind("rpg-sao-clear-npcs", (e) => clearArray("npc", e));
@@ -14464,7 +14564,7 @@ if (event_types?.CHAT_CHANGED) {
 // SillyTavern closes any open drawer (the lorebook editor, the character list,
 // settings) when you press anywhere outside it. Presses on the HUD stop here,
 // so using the HUD (minimizing, the Lore tab, Open in lorebook) leaves them open.
-const HUD_ROOTS = "#rpg-hud-container, #rpg-lore-full, #rpg-transfer, #rpg-status-corner";
+const HUD_ROOTS = "#rpg-hud-container, #rpg-lore-full, #rpg-transfer, #rpg-status-corner, #rpg-lore-badge";
 function keepDrawersOpen() {
   if (!document.body) { document.addEventListener("DOMContentLoaded", keepDrawersOpen, { once: true }); return; }
   ["mousedown", "touchstart"].forEach((type) => document.body.addEventListener(type, (e) => {
