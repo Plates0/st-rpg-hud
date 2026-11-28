@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.21";
+const HUD_BUILD = "2026-11-28.22";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -7731,6 +7731,7 @@ let loreSel = null;                // id of the record on show; null = the newes
 let loreView = "chain";            // "chain" | "books"
 let loreQuery = "";
 let loreFull = false;              // the Lore view opened full screen
+const loreFilter = new Set();      // which kinds to show (Chat, Recursion…); empty = all
 let loreGen = null;                // the generation in progress: { type, t, recId }
 let loreScan = null;               // scan steps of the scan in progress
 let loreWi = null;                 // SillyTavern's world-info module, for its scan settings
@@ -8487,11 +8488,22 @@ function loreHtml(inFull = false) {
     roots.sort((a, b) => (both ? books.indexOf(a.w) - books.indexOf(b.w) : 0) || order.indexOf(a.how) - order.indexOf(b.how));
     const legend = both && books.length ? `<div class="rpg-lore-legend">${books.map((w) =>
       `<span class="lg" style="--bk:${colorOf.get(w)}"><i></i>${escHtml(w)} <b>${rec.entries.filter((r) => r.w === w).length}</b></span>`).join("")}</div>` : "";
-    body = legend + roots.map((r) => walk(r, 0)).join("") + rec.entries.filter((r) => !seen.has(r.id)).map((r) => loreRow(r, byId, kids, 0, both ? colorOf.get(r.w) : null)).join("");
+    if (!loreFilter.size) {
+      body = legend + roots.map((r) => walk(r, 0)).join("") + rec.entries.filter((r) => !seen.has(r.id)).map((r) => loreRow(r, byId, kids, 0, both ? colorOf.get(r.w) : null)).join("");
+    } else {
+      // filtered: the chain's order, but flat, since a hidden entry would leave its children hanging
+      const ordered = [];
+      const walk2 = (r) => { if (ordered.includes(r)) return; ordered.push(r); (kids.get(r.id) || []).forEach(walk2); };
+      roots.forEach(walk2); rec.entries.forEach((r) => { if (!ordered.includes(r)) ordered.push(r); });
+      body = legend + ordered.filter((r) => loreFilter.has(loreKind(r))).map((r) => loreRow(r, byId, kids, 0, both ? colorOf.get(r.w) : null)).join("");
+    }
   } else {
-    body = books.map((w) => `<div class="rpg-lore-book">${escHtml(w)}</div>` +
-      rec.entries.filter((r) => r.w === w).map((r) => loreRow(r, byId, kids, 0)).join("")).join("");
+    body = books.map((w) => {
+      const rows = rec.entries.filter((r) => r.w === w && (!loreFilter.size || loreFilter.has(loreKind(r))));
+      return rows.length ? `<div class="rpg-lore-book">${escHtml(w)}</div>` + rows.map((r) => loreRow(r, byId, kids, 0)).join("") : "";
+    }).join("");
   }
+  if (loreFilter.size && !body.replace(/<div class="rpg-lore-legend">[\s\S]*?<\/div>/, "").trim()) body += `<p class="rpg-notes-empty">No entries of that kind in this reply.</p>`;
   const skipped = rec.skipped?.length ? `<details class="rpg-lore-skip"><summary>Matched but left out (${rec.skipped.length})</summary>
       ${rec.skipped.map((s) => `<div class="m"><b>${escHtml(s.title)}</b> · ${escHtml(s.w)} · ${s.why === "budget" ? "over the lorebook token budget" : "lost its probability roll"}</div>`).join("")}
     </details>` : "";
@@ -8515,7 +8527,8 @@ function loreHtml(inFull = false) {
         ${rec.mes !== null && rec.mes !== undefined ? `<button id="rpg-lore-goto">Go to message</button>` : ""}
       </span>
     </div>
-    <div class="rpg-notes-meta">${escHtml(sum)}${rec.live ? " · the reply is still being written" : ""}</div>`;
+    <div class="rpg-notes-meta">${escHtml(sum)}${rec.live ? " · the reply is still being written" : ""}</div>
+    ${loreFilterChips(rec)}`;
   const head = whole
     ? `<div class="rpg-lore-head ${loreSkinKind()}">${nav}${search}</div>`
     : `${nav}<div class="rpg-lore-head slim ${loreSkinKind()}">${search || `<span class="sp"></span>`}${fsBtn}</div>`;
@@ -8525,6 +8538,21 @@ function loreHtml(inFull = false) {
     <p class="rpg-notes-empty" id="rpg-lore-none" style="display:none">No entries match.</p>
     ${skipped}
     ${(uiSettings.skin || "classic") === "sao" && !inFull ? "" : LORE_JUMPS}
+  </div>`;
+}
+// Filter chips: one per kind in this reply, with its count. Tap to show only
+// that kind; tap more to add them; All shows everything again.
+const LORE_KIND_ORDER = ["chat", "rec", "const", "sticky", "card", "forced", "vector", "ext"];
+const loreKind = (r) => r.how || "ext";
+function loreFilterChips(rec) {
+  if (!rec.entries.length) return "";
+  const counts = new Map();
+  rec.entries.forEach((r) => counts.set(loreKind(r), (counts.get(loreKind(r)) || 0) + 1));
+  const kinds = LORE_KIND_ORDER.filter((k) => counts.has(k) || loreFilter.has(k));
+  if (kinds.length < 2 && !loreFilter.size) return "";
+  return `<div class="rpg-lore-filters">
+    <button data-lore-filter="" class="${loreFilter.size ? "" : "on"}">All <b>${rec.entries.length}</b></button>
+    ${kinds.map((k) => `<button data-lore-filter="${k}" class="tagf ${k}${loreFilter.has(k) ? " on" : ""}" title="${escAttr((LORE_HOW[k] || LORE_HOW.ext).tip)}">${(LORE_HOW[k] || LORE_HOW.ext).tag} <b>${counts.get(k) || 0}</b></button>`).join("")}
   </div>`;
 }
 const loreSkinKind = () => { const sk = uiSettings.skin || "classic"; return sk === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic"; };
@@ -8569,6 +8597,12 @@ function bindLore(root) {
     else if (window.toastr) hudToast.info("That message isn't loaded in the chat view.");
   });
   root.querySelectorAll("[data-lore-view]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreView = b.dataset.loreView; renderRPG(); });
+  root.querySelectorAll("[data-lore-filter]").forEach((b) => b.onclick = (e) => {
+    e.stopPropagation();
+    const k = b.dataset.loreFilter;
+    if (!k) loreFilter.clear(); else if (loreFilter.has(k)) loreFilter.delete(k); else loreFilter.add(k);
+    renderRPG();
+  });
   root.querySelectorAll(".rpg-lore summary").forEach((s) => s.addEventListener("click", (e) => e.stopPropagation()));
   btn("#rpg-lore-fs", () => { loreFull = !loreFull; renderRPG(); });
   root.querySelectorAll(".rpg-lore-gomes").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreGoToMessage(Number(b.dataset.mes)); });
@@ -8786,6 +8820,16 @@ const LORE_CSS = `
 .rpg-lore-row.bk > summary{padding-left:9px}
 .rpg-lore-row .bkn{margin-left:6px; font-weight:normal; font-size:.78em; color:var(--bk); opacity:.95; white-space:nowrap}
 .rpg-lore-row .why i{font-style:normal; opacity:.8}
+.rpg-lore-filters{display:flex; flex-wrap:wrap; gap:4px}
+.rpg-lore-filters button{font-size:.78em; padding:1px 7px; border-radius:10px; border:1px solid rgba(127,127,127,.45); background:rgba(127,127,127,.1); letter-spacing:.03em}
+.rpg-lore-filters button b{font-weight:normal; opacity:.65; margin-left:2px}
+.rpg-lore-filters button.tagf{text-transform:uppercase}
+.rpg-lore-filters button.on{background:rgba(127,127,127,.32); border-color:currentColor; font-weight:bold}
+.rpg-lore-filters .chat{color:#7fc8ff} .rpg-lore-filters .rec{color:#c3a6ff} .rpg-lore-filters .const{color:#c9c9c9}
+.rpg-lore-filters .sticky{color:#ffc266} .rpg-lore-filters .card{color:#8fe3b0} .rpg-lore-filters :is(.forced,.vector,.ext){color:#ff9e9e}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-filters .chat{color:#1d6fb8} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-filters .rec{color:#7046c8}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-filters .const{color:#666} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-filters .sticky{color:#b26b00}
+:is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-filters .card{color:#1f8a4c} :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-filters :is(.forced,.vector,.ext){color:#c43c3c}
 .rpg-lore-legend{display:flex; flex-wrap:wrap; gap:4px 10px; font-size:.85em; margin:0 0 2px}
 .rpg-lore-legend .lg{display:inline-flex; align-items:center; gap:4px; opacity:.9}
 .rpg-lore-legend .lg i{width:9px; height:9px; border-radius:2px; background:var(--bk); display:inline-block}
@@ -11823,7 +11867,8 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.21", items: [
+  { build: "2026-11-28.22", items: [
+    "Lore: filter chips under the summary, one per kind with its count (Chat, Recursion, Always, Sticky, Other…). Tap one to show only those entries, more to combine them, All to show everything.",
     "New option, Entry count when minimized (under Lore tab, on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in; tap it to open the HUD on the Lore tab.",
     "New option, Lore tab (top of Settings, on by default): turn it off and the Lore tab goes away and the HUD does no lorebook work at all when you send.",
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
@@ -12028,6 +12073,7 @@ const CLASSIC_HELP = [
   ["The dot", "Top right. Green: the latest reply has a valid state. Yellow: the block is broken (tap for details). Grey: no block."],
   ["Tabs", "Party, Bonds, Timers, Items, Skills, Passive, Mastery, Quest, Environment, Log, Lore and Notes. Pick a character from the name dropdown to see their tabs. When the panel is wide enough, the tab row centres itself."],
   ["Lore", "Which lorebook entries went into the latest reply, and why: Chat (a keyword in the recent messages), Recursion (a keyword in another entry's text), Always, Sticky (with how many more messages it stays on), Card, Vector, or Other. It fills in as soon as you send. Chain shows which entry set off which; By book groups them by lorebook; Both shows the chain with each entry's book. Tap an entry for its keywords (the one that matched is bold, secondary keywords dashed), where its secondary keyword was, Go to buttons that jump to the message with a keyword, Show full text and Open in lorebook. Matched but left out lists entries cut by the token budget or a probability roll. Only the latest reply is kept."],
+  ["Lore: filters", "The chips under the summary show how many entries got in each way. Tap one (Chat, Recursion, Sticky…) to show only those; tap more to add them; All shows everything again. While filtered, the chain is shown flat, in the same order."],
   ["Lore: Why Other?", "For an entry the HUD can't explain, Why Other? shows what it checked when you sent: where each keyword was or wasn't found (scanned messages, older ones, other entries, the card), near misses, the secondary keywords, the scan depth and the entry's settings, with the likeliest reason. Copy it to share it. Report (in full screen; in Lore & Notes only, the footer button) does the same for the whole reply."],
   ["Lore: full screen", "The corner button next to the arrows opens Lore across the whole screen; ✕ or Esc closes it. The search box (and, full screen, all the controls) stays at the top as you scroll; the round buttons jump to the top or bottom."],
   ["Entry count", "Settings, under Lore tab (on by default): while the HUD is minimized, a faint number under its button or tab shows how many lorebook entries this turn brought in. Tap the number to open the HUD on the Lore tab."],
