@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.16";
+const HUD_BUILD = "2026-11-28.17";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -571,6 +571,7 @@ const defaultUiSettings = {
   minTabY: null,          // where the side tab was slid to: its centre, as a fraction of the screen height
   minLock: false,         // the minimized tab / button can't be moved
   meterIcons: {},         // System and Gray Fog: icons chosen for meters, by meter name (like meterColors)
+  loreTrack: true,        // the Lore tab: record which lorebook entries go into each reply
   loreOnly: false,        // Lore & Notes only: no RPG state, no prompt changes, just the Lore and Notes tabs
   statusCorner: false,    // Classic / System / Gray Fog: your current statuses and timers in the top-left corner
   statusCornerMin: false, // ...and keep them there while the HUD is minimized
@@ -4181,7 +4182,8 @@ function renderClassicSkin() {
   const FONT_SIZE = `${0.9 * hudFontScale()}em`;
 
   const LO = !!uiSettings.loreOnly;   // Lore & Notes only
-  if (LO && !["lore", "notes"].includes(activeTab)) activeTab = "lore";
+  if (LO && !["lore", "notes"].includes(activeTab)) activeTab = loreEnabled() ? "lore" : "notes";
+  if (activeTab === "lore" && !loreEnabled()) activeTab = LO ? "notes" : "party";
   let latest = { status: "nochat", label: LO ? "Lore & Notes" : "", detail: "" };
   if (!LO) {
     try {
@@ -4445,6 +4447,10 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
             <span title="Turns off everything to do with RPG state (reading replies, the status window, prompt changes) and keeps only the Lore and Notes tabs. For bots that aren't RPGs.">Lore &amp; Notes only</span>
             <input type="checkbox" id="rpg-settings-loreonly" ${LO ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
           </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:${LO ? "6" : "12"}px; background:rgba(255,255,255,0.05); padding:8px; border-radius:4px;">
+            <span title="Records which lorebook entries go into each reply and why. Turn it off when you don't need it: the HUD then does no lorebook work when you send.">Lore tab</span>
+            <input type="checkbox" id="rpg-settings-loretrack" ${loreEnabled() ? "checked" : ""} style="cursor:pointer; width:18px; height:18px;">
+          </div>
           ${LO ? `<div style="font-size:0.72em; color:#888; margin-bottom:12px; line-height:1.3;">RPG features are off: replies aren't read, nothing is added to the prompt, and only Lore and Notes are shown. Turn this off to get everything back.</div>` : ""}
           <div${LO ? ' style="display:none"' : ""}>
           <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Actions</div>
@@ -4693,7 +4699,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
     `}
 
       <div id="rpg-tab-strip" data-scroll-key="c:strip" style="display:flex; overflow-x:auto; white-space:nowrap; gap:2px; border-bottom:1px solid ${SYS ? "rgba(var(--t-143_208_255, 143,208,255),0.35)" : "#555"}; margin-bottom:5px; padding-bottom:2px; scrollbar-gutter:stable;">
-        ${LO ? `<div id="tab-lore" style="${tabStyle("lore")}">Lore</div><div id="tab-notes" style="${tabStyle("notes")}">Notes</div>` : `
+        ${LO ? `${loreEnabled() ? `<div id="tab-lore" style="${tabStyle("lore")}">Lore</div>` : ""}<div id="tab-notes" style="${tabStyle("notes")}">Notes</div>` : `
         <div id="tab-party" style="${tabStyle("party")}">Party</div>
 		<div id="tab-bonds" style="${tabStyle("bonds")}">Bonds</div>
 	    <div id="tab-timers" style="${tabStyle("timers")}">Timers</div>
@@ -4704,7 +4710,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
         <div id="tab-quest" style="${tabStyle("quests")}">Quest</div>
         <div id="tab-env" style="${tabStyle("env")}">Environment</div>
         <div id="tab-log" style="${tabStyle("log")}">Log</div>
-        <div id="tab-lore" style="${tabStyle("lore")}">Lore</div>
+        ${loreEnabled() ? `<div id="tab-lore" style="${tabStyle("lore")}">Lore</div>` : ""}
         <div id="tab-notes" style="${tabStyle("notes")}">Notes</div>`}
       </div>
 
@@ -4736,7 +4742,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
 	    box-sizing:border-box;
 	  ">${ico("⚙️", "gear")}</button>
 	
-	  ${LO ? `<button id="rpg-lore-report-btn" title="Lore report: every entry in the latest reply and why it got in, to copy" style="
+	  ${LO && loreEnabled() ? `<button id="rpg-lore-report-btn" title="Lore report: every entry in the latest reply and why it got in, to copy" style="
 	    background:#333; border:1px solid #777; color:#fff;
 	    cursor:pointer; width:34px; height:26px;
 	    display:flex; align-items:center; justify-content:center;
@@ -5062,6 +5068,8 @@ container.querySelectorAll(".rpg-resize").forEach((handle) => {
 	    uiSettings.minTabY = null; uiSettings.fogOrbPos = null; saveUiSettings(); renderRPG();
 	    if (window.toastr) hudToast.success("The minimized tab is back in its usual spot.");
 	  };
+	  const ltEl = document.getElementById("rpg-settings-loretrack");
+	  if (ltEl) { ltEl.onclick = (e) => e.stopPropagation(); ltEl.onchange = () => setLoreTrack(ltEl.checked); }
 	  const loEl = document.getElementById("rpg-settings-loreonly");
 	  if (loEl) { loEl.onclick = (e) => e.stopPropagation(); loEl.onchange = () => setLoreOnly(loEl.checked); }
 	  const scEl = document.getElementById("rpg-settings-sc");
@@ -8199,7 +8207,20 @@ function openLoreReport(onlyId = null) {
 }
 
 // ---- SillyTavern events ----
-function loreOn(name, fn) { const evt = event_types?.[name]; if (evt) eventSource.on(evt, (...a) => { try { fn(...a); } catch (err) { console.warn("RPG HUD: lore", name, err); } }); }
+const loreEnabled = () => uiSettings.loreTrack !== false;
+// with the Lore tab off, none of this runs: nothing is watched, worked out or saved
+function loreOn(name, fn) { const evt = event_types?.[name]; if (evt) eventSource.on(evt, (...a) => { if (!loreEnabled() && name !== "CHAT_CHANGED") return; try { fn(...a); } catch (err) { console.warn("RPG HUD: lore", name, err); } }); }
+function setLoreTrack(on) {
+  uiSettings.loreTrack = !!on;
+  saveUiSettings();
+  if (!on) {
+    loreGen = null; loreScan = null; loreFull = false;
+    if (activeTab === "lore") activeTab = uiSettings.loreOnly ? "notes" : "party";
+    if (saoPanel === "lore") saoPanel = null;
+  }
+  if (window.toastr) hudToast.info(on ? "Lore tab on: it fills in from your next message." : "Lore tab off: lorebook entries aren't tracked.");
+  renderRPG();
+}
 
 loreOn("GENERATION_STARTED", (type, opts, dryRun) => {
   if (dryRun) return;
@@ -8622,7 +8643,7 @@ async function loreOpenEntry(world, uid, title) {
 // the full-screen Lore view, styled after the current skin
 function renderLoreFull() {
   let el = document.getElementById("rpg-lore-full");
-  if (!loreFull) { if (el) el.remove(); return; }
+  if (!loreFull || !loreEnabled()) { loreFull = false; if (el) el.remove(); return; }
   if (!el) {
     el = document.createElement("div");
     el.id = "rpg-lore-full";
@@ -10093,13 +10114,14 @@ function hudFitWidthToTabs() {
 function setLoreOnly(on) {
   uiSettings.loreOnly = !!on;
   saveUiSettings();
-  if (on) { if (!["lore", "notes"].includes(activeTab)) activeTab = "lore"; if (saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null; }
+  if (on) { if (!["lore", "notes"].includes(activeTab)) activeTab = loreEnabled() ? "lore" : "notes"; if (saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null; }
   if (window.toastr) hudToast.info(on ? "Lore & Notes only: RPG features are off." : "RPG features are back on.");
   renderRPG();
   if (!on) { try { checkMessage(); } catch {} }   // read the chat again
 }
 function saoTabsShown() {
-  return uiSettings.loreOnly ? SAO_TABS.filter((t) => ["lore", "notes", "gear"].includes(t.id)) : SAO_TABS;
+  const tabs = uiSettings.loreOnly ? SAO_TABS.filter((t) => ["lore", "notes", "gear"].includes(t.id)) : SAO_TABS;
+  return loreEnabled() ? tabs : tabs.filter((t) => t.id !== "lore");
 }
 // the header that replaces the status window
 function loreOnlyHeadHtml(SYS, borderColor) {
@@ -11695,7 +11717,8 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
-  { build: "2026-11-28.16", items: [
+  { build: "2026-11-28.17", items: [
+    "New option, Lore tab (top of Settings, on by default): turn it off and the Lore tab goes away and the HUD does no lorebook work at all when you send.",
     "Lore: a third view, Both, shows the recursion chain with each entry's lorebook: a coloured stripe and the book's name on every entry, a key of the books at the top, and the book named when a chain crosses into another one.",
     "Using the HUD no longer closes SillyTavern's open drawers: you can minimize it, switch tabs or press Open in lorebook and the lorebook editor (or any other drawer) stays open.",
     "New Lore tab (in the SAO skin, a Lore button): the lorebook entries that went into each reply, and why each one got in: a keyword in the chat, always on, sticky, or set off by another entry's text. Chain view shows recursion as a tree (which entry triggered which, and by what keyword); By book groups them by lorebook. Tap an entry for its keywords and text. Entries that matched but were cut by the token budget or a probability roll are listed too. Only the latest reply is kept (older replies' lore isn't saved). For an entry marked Other, Why Other? shows everything the HUD checked (where each keyword was or wasn't found, the scan depth, the entry's settings) and the likeliest reason, and a Report (the footer button in Lore & Notes only, or in full screen) gives the whole reply as text to copy.",
@@ -12251,6 +12274,7 @@ function saoSettingsHtml() {
 
   const rp = (html) => (uiSettings.loreOnly ? "" : html);   // RPG-only rows, hidden in Lore & Notes only
   return toggle("rpg-sao-sw-loreonly", "Lore & Notes only", !!uiSettings.loreOnly)
+    + toggle("rpg-sao-sw-loretrack", "Lore tab", loreEnabled())
     + rp(row("rpg-sao-edit", "&#9998;", "Edit state"))
     + rp(row("rpg-sao-remove", "&#10007;", "Remove character"))
     + rp(row("rpg-sao-clear-npcs", "&#9634;", "Clear NPCs"))
@@ -12385,6 +12409,7 @@ function renderSaoSkin() {
 
   const LO = !!uiSettings.loreOnly;
   if (LO && saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null;
+  if (saoPanel === "lore" && !loreEnabled()) saoPanel = null;
   let latest = { status: "nochat", label: LO ? "Lore & Notes" : "", detail: "" };
   if (!LO) { try { latest = updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {} }
 
@@ -12816,6 +12841,7 @@ function saoBind() {
   // doesn't use — its visibility is saoPanel, so close that instead
   bind("rpg-error-close", () => { isErrorOpen = false; saoPanel = null; renderRPG(); });
   bind("rpg-sao-sw-loreonly", () => setLoreOnly(!uiSettings.loreOnly));
+  bind("rpg-sao-sw-loretrack", () => setLoreTrack(!loreEnabled()));
   bind("rpg-sao-edit", openEditorFromSettings);
   bind("rpg-sao-remove", removeActiveCharacter);
   bind("rpg-sao-clear-npcs", (e) => clearArray("npc", e));
