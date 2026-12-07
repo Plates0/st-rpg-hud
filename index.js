@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-12-05.2";
+const HUD_BUILD = "2026-12-06.1";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -1503,7 +1503,7 @@ function rpgToast(kind, msg) {
 }
 
 setInterval(() => {
-  if (uiSettings.hudEnabled === false || !notagWatch || notagWatch.done) return;
+  if (uiSettings.hudEnabled === false || uiSettings.loreOnly || !notagWatch || notagWatch.done) return;
   try { updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {}
 }, 1000);
 
@@ -4309,9 +4309,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
     const { root, display, type, isVehicle } = getActiveData();
     if (SYS) container.className = `rpg-sys${FOG ? " rpg-fog" : ""} rpg-sys-${isVehicle ? "veh" : type}`;
     if (FOG) fogFoldClasses(container, false);
-    const context = SillyTavern.getContext();
-    const chat = context?.chat;
-    latest = updateLatestStatusAndToast(chat);
+    if (!LO) latest = updateLatestStatusAndToast(SillyTavern.getContext()?.chat);   // Lore & Notes only: replies aren't checked
 
     const latestTitle = latest.detail
       ? `${latest.label}\n${latest.detail}`
@@ -10361,6 +10359,7 @@ function hudFitWidthToTabs() {
 // ---- Lore & Notes only ----
 function setLoreOnly(on) {
   uiSettings.loreOnly = !!on;
+  notagWatch = null; replyReceivedAt = 0;
   saveUiSettings();
   if (on) { if (!["lore", "notes"].includes(activeTab)) activeTab = loreEnabled() ? "lore" : "notes"; if (saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null; }
   if (window.toastr) hudToast.info(on ? "Lore & Notes only: RPG features are off." : "RPG features are back on.");
@@ -14594,7 +14593,6 @@ function scanSignature(context, chat) {
 let scanSeenMes = null;
 const checkMessage = async (manual = false, auto = false) => {
   if (!hudOn() || bondsEditMode || timersEditMode) return;
-  if (manual) console.log("RPG HUD: Manual Scan...");
 
   const context = SillyTavern.getContext();
   const chat = context?.chat;
@@ -14607,6 +14605,8 @@ const checkMessage = async (manual = false, auto = false) => {
   } else {
     scanSeen = ""; scanSeenMes = null;
   }
+  if (uiSettings.loreOnly) { renderRPG(); return; }   // Lore & Notes only: replies aren't read for a state block
+  if (manual) console.log("RPG HUD: Manual Scan...");
   const chatKey = currentChatKey(context);
   if (chatKey !== lastChatKey) {
     lastChatKey = chatKey;
@@ -14617,7 +14617,6 @@ const checkMessage = async (manual = false, auto = false) => {
     loadBondBlocklist(chatKey);       // also loads who auto-add has added in this chat
     warmTurnCache(chat);              // read older replies' blocks in spare moments, so the Log opens fast
   }
-  if (uiSettings.loreOnly) { renderRPG(); return; }   // Lore & Notes only: replies aren't read for a state block
 
   const rawBlock = findLatestRpgBlock(chat);
   if (!rawBlock) {
@@ -14706,7 +14705,7 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
   const evt = event_types?.[name];
   if (!evt) return;
   eventSource.on(evt, () => {
-    if (name === "MESSAGE_RECEIVED") { replyReceivedAt = Date.now(); lastReplyAt = Date.now(); }
+    if (name === "MESSAGE_RECEIVED" && !uiSettings.loreOnly) { replyReceivedAt = Date.now(); lastReplyAt = Date.now(); }
     // an edit or deletion can change history underneath the cached ledger
     if (name === "MESSAGE_UPDATED" || name === "MESSAGE_EDITED" || name === "MESSAGE_DELETED") {
       invalidateHistoryMemory();
