@@ -531,7 +531,7 @@ let lastPipeError = {
 const UI_SETTINGS_KEY = "rpgHud:uiSettings";
 // Bump on every release. Shown at the foot of the SAO settings menu and in the
 // console, so it's obvious when the browser is still serving a cached copy.
-const HUD_BUILD = "2026-11-28.24";
+const HUD_BUILD = "2026-12-06.1";
 console.log(`RPG HUD build ${HUD_BUILD}`);
 
 const defaultUiSettings = {
@@ -1503,7 +1503,7 @@ function rpgToast(kind, msg) {
 }
 
 setInterval(() => {
-  if (uiSettings.hudEnabled === false || !notagWatch || notagWatch.done) return;
+  if (uiSettings.hudEnabled === false || uiSettings.loreOnly || !notagWatch || notagWatch.done) return;
   try { updateLatestStatusAndToast(SillyTavern.getContext()?.chat); } catch {}
 }, 1000);
 
@@ -4309,9 +4309,7 @@ container.style.cssText = `position: fixed; top: 50px; right: 20px;
     const { root, display, type, isVehicle } = getActiveData();
     if (SYS) container.className = `rpg-sys${FOG ? " rpg-fog" : ""} rpg-sys-${isVehicle ? "veh" : type}`;
     if (FOG) fogFoldClasses(container, false);
-    const context = SillyTavern.getContext();
-    const chat = context?.chat;
-    latest = updateLatestStatusAndToast(chat);
+    if (!LO) latest = updateLatestStatusAndToast(SillyTavern.getContext()?.chat);   // Lore & Notes only: replies aren't checked
 
     const latestTitle = latest.detail
       ? `${latest.label}\n${latest.detail}`
@@ -7775,10 +7773,16 @@ const LORE_CHATS = 8;              // chats whose latest reply is kept
 const LORE_PREVIEW = 220;          // characters of each entry's text kept for the preview
 const LORE_SEARCH_AT = 10;
 let loreSel = null;                // id of the record on show; null = the newest
-let loreView = "chain";            // "chain" | "books"
+// the view and order you picked are remembered (with the other HUD settings)
+let loreView = ["chain", "both", "books"].includes(uiSettings.loreView) ? uiSettings.loreView : "chain";   // "chain" | "both" | "books"
 let loreQuery = "";
 let loreFull = false;              // the Lore view opened full screen
 const loreFilter = new Set();      // which kinds to show (Chat, Recursion…); empty = all
+let loreSort = uiSettings.loreSort === "size" ? "size" : "chain";   // "chain" (the views' own order) | "size" (largest first)
+// About how many tokens an entry's text is: roughly four characters a token in
+// English. An estimate; the real count depends on the model's tokenizer.
+const loreTok = (r) => Math.max(1, Math.round((Number(r?.len) || String(r?.text || "").length) / 4));
+const loreTokFmt = (n) => n >= 10000 ? `${(n / 1000).toFixed(0)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 const loreFullCache = new Map();   // "book.uid" -> an entry's full text, once loaded
 const loreFullOpen = new Set();    // entries showing their full text
 let loreGen = null;                // the generation in progress: { type, t, recId }
@@ -8209,7 +8213,7 @@ function loreReportText(rec, onlyId = null) {
     const sec2 = r.secAt ? ` · secondary (${r.secLogic || "AND ANY"}) ${r.secAt}` : "";
     const why = r.how === "rec" ? `from ${byId.get(r.from[0])?.title || "?"} · "${r.key}"${sec2}` : r.how === "chat" ? `"${r.key}" in the chat${Number.isInteger(r.keyMes) ? ` (message #${r.keyMes})` : ""}${sec2}`
       : r.how === "card" ? `"${r.key}" in ${r.where || "the card"}` : r.how === "sticky" ? `sticky${r.stk != null ? ` · ${r.stk} more` : ""}` : "";
-    L.push(`[${how}] ${r.title} (${r.w} #${r.uid})${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
+    L.push(`[${how}] ${r.title} (${r.w} #${r.uid}) · ~${loreTok(r)} tokens${r.loop ? ` · step ${r.loop}` : ""}${why ? ` · ${why}` : ""}`);
     if (r.sec?.length) {
       const st = r.secOff ? "not used (selective is off)" : r.secNote ? r.secNote : r.secLogic
         ? `${r.secLogic}: ${(r.secHits || []).map((h) => `"${h.k}" in ${h.at}${Number.isInteger(h.mes) ? ` (message #${h.mes})` : ""}`).join(", ") || (r.secMiss?.length ? `missing ${r.secMiss.map((k) => `"${k}"`).join(", ")}` : "none found")}`
@@ -8474,7 +8478,7 @@ function loreRow(r, byId, kids, depth, bookColor = null) {
   const set_ = set.length ? `<div class="m">Set off: ${set.map((c) => escHtml(c.title)).join(", ")}</div>` : "";
   const hay = `${r.title}\n${r.w}\n${(r.keys || []).join(" ")}`.toLowerCase();
   return `<details class="rpg-lore-row${depth ? " kid" : ""}${bookColor ? " bk" : ""}" data-text="${escAttr(hay)}" style="--d:${depth}${bookColor ? `; --bk:${bookColor}` : ""}">
-    <summary>${loreTags(r)}<span class="t">${escHtml(r.title)}${bookColor ? `<span class="bkn">${escHtml(r.w)}</span>` : ""}</span><span class="why">${loreReason(r, byId, !!bookColor)}</span></summary>
+    <summary>${loreTags(r)}<span class="t">${escHtml(r.title)}${bookColor ? `<span class="bkn">${escHtml(r.w)}</span>` : ""}</span><span class="tk" title="About ${loreTok(r)} tokens (${r.len} characters)">~${loreTokFmt(loreTok(r))}</span><span class="why">${loreReason(r, byId, !!bookColor)}</span></summary>
     <div class="rpg-lore-more">
       <div class="m">${escHtml(r.w || "")} · entry ${escHtml(String(r.uid))}${r.loop ? ` · step ${r.loop}` : ""}${r.norec ? " · its text doesn't trigger others" : ""}</div>
       ${r.stk != null ? `<div class="m">Sticky${r.stkN ? ` (${r.stkN} message${r.stkN === 1 ? "" : "s"})` : ""}: ${r.how === "sticky" ? "stays on for" : "now stays on for"} ${loreLeft(r.stk)}</div>` : ""}
@@ -8519,10 +8523,19 @@ function loreHtml(inFull = false) {
   const books = [...new Set(rec.entries.map((r) => r.w))];
   const recCount = rec.entries.filter((r) => r.how === "rec").length;
   const sum = rec.entries.length
-    ? `${rec.entries.length} entr${rec.entries.length === 1 ? "y" : "ies"} · ${books.length} book${books.length === 1 ? "" : "s"}${recCount ? ` · ${recCount} by recursion` : ""}`
+    ? `${rec.entries.length} entr${rec.entries.length === 1 ? "y" : "ies"} · ${books.length} book${books.length === 1 ? "" : "s"}${recCount ? ` · ${recCount} by recursion` : ""} · ~${loreTokFmt(rec.entries.reduce((a, r) => a + loreTok(r), 0))} tokens`
     : "No lorebook entries went into this one.";
   let body = "";
-  if (loreView === "chain" || loreView === "both") {
+  const bySize = (a, b) => (Number(b.len) || 0) - (Number(a.len) || 0);
+  if ((loreView === "chain" || loreView === "both") && loreSort === "size") {
+    // largest first: flat, like a filtered chain (the "from …" line still says where each came from)
+    const both = loreView === "both";
+    const colorOf = new Map(books.map((w, i) => [w, LORE_BOOK_COLORS[i % LORE_BOOK_COLORS.length]]));
+    const legend = both && books.length ? `<div class="rpg-lore-legend">${books.map((w) =>
+      `<span class="lg" style="--bk:${colorOf.get(w)}"><i></i>${escHtml(w)} <b>${rec.entries.filter((r) => r.w === w).length}</b></span>`).join("")}</div>` : "";
+    body = legend + rec.entries.filter((r) => !loreFilter.size || loreFilter.has(loreKind(r))).slice().sort(bySize)
+      .map((r) => loreRow(r, byId, kids, 0, both ? colorOf.get(r.w) : null)).join("");
+  } else if (loreView === "chain" || loreView === "both") {
     const both = loreView === "both";
     const colorOf = new Map(books.map((w, i) => [w, LORE_BOOK_COLORS[i % LORE_BOOK_COLORS.length]]));
     const seen = new Set();
@@ -8549,7 +8562,9 @@ function loreHtml(inFull = false) {
   } else {
     body = books.map((w) => {
       const rows = rec.entries.filter((r) => r.w === w && (!loreFilter.size || loreFilter.has(loreKind(r))));
-      return rows.length ? `<div class="rpg-lore-book">${escHtml(w)}</div>` + rows.map((r) => loreRow(r, byId, kids, 0)).join("") : "";
+      if (loreSort === "size") rows.sort(bySize);
+      const tk = rows.reduce((a, r) => a + loreTok(r), 0);
+      return rows.length ? `<div class="rpg-lore-book">${escHtml(w)} <span class="tk">~${loreTokFmt(tk)} tokens</span></div>` + rows.map((r) => loreRow(r, byId, kids, 0)).join("") : "";
     }).join("");
   }
   if (loreFilter.size && !body.replace(/<div class="rpg-lore-legend">[\s\S]*?<\/div>/, "").trim()) body += `<p class="rpg-notes-empty">No entries of that kind in this reply.</p>`;
@@ -8571,6 +8586,7 @@ function loreHtml(inFull = false) {
       <span class="rpg-notes-seg">
         <button data-lore-view="chain" class="${loreView === "chain" ? "on" : ""}">Chain</button><button data-lore-view="both" class="${loreView === "both" ? "on" : ""}" title="The chain, with each entry's lorebook shown">Both</button><button data-lore-view="books" class="${loreView === "books" ? "on" : ""}">By book</button>
       </span>
+      <button id="rpg-lore-sort" class="rpg-lore-sortbtn${loreSort === "size" ? " on" : ""}" title="${loreSort === "size" ? "Sorted by size, largest first: tap for the usual order" : "Sort by size, largest first"}">${loreSort === "size" ? "Size ↓" : "Sort: size"}</button>
       <span class="rpg-lore-acts2">
         ${inFull || (uiSettings.loreOnly && (uiSettings.skin || "classic") === "sao") ? `<button id="rpg-lore-report" title="Every entry and why it got in, to copy">Report</button>` : ""}
         ${rec.mes !== null && rec.mes !== undefined ? `<button id="rpg-lore-goto">Go to message</button>` : ""}
@@ -8645,7 +8661,8 @@ function bindLore(root) {
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
     else if (window.toastr) hudToast.info("That message isn't loaded in the chat view.");
   });
-  root.querySelectorAll("[data-lore-view]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreView = b.dataset.loreView; renderRPG(); });
+  root.querySelectorAll("[data-lore-view]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); loreView = uiSettings.loreView = b.dataset.loreView; saveUiSettings(); renderRPG(); });
+  btn("#rpg-lore-sort", () => { loreSort = uiSettings.loreSort = loreSort === "size" ? "chain" : "size"; saveUiSettings(); renderRPG(); });
   root.querySelectorAll("[data-lore-filter]").forEach((b) => b.onclick = (e) => {
     e.stopPropagation();
     const k = b.dataset.loreFilter;
@@ -8743,48 +8760,42 @@ function loreBadgeAnchor() {
   const c = document.getElementById("rpg-hud-container");
   return c ? (c.querySelector(".fog-orb, .fog-tab") || c) : null;
 }
+// The number lives inside the minimized button's own element, so it moves with
+// it (dragging, sliding, animations) instead of being placed by measuring.
 function renderLoreBadge() {
-  let el = document.getElementById("rpg-lore-badge");
+  document.querySelectorAll("#rpg-lore-badge").forEach((x) => x.remove());
   const anchor = loreBadgeAnchor();
   const n = anchor ? loreBadgeCount() : 0;
-  if (!n) { if (el) el.remove(); return; }
-  if (!el) {
-    el = document.createElement("button");
-    el.id = "rpg-lore-badge";
-    el.addEventListener("click", (e) => { e.stopPropagation(); openLoreFromBadge(); });
-    document.body.appendChild(el);
-    loreBadgeStyle();
-  }
-  const kind = (uiSettings.skin || "classic") === "sao" ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic";
-  el.className = kind;
+  if (!n) return;
+  loreBadgeStyle();
+  const sao = anchor.id === "rpg-sao-min";
+  const orb = anchor.classList?.contains("fog-orb");
+  const host = sao ? anchor.parentNode : document.getElementById("rpg-hud-container");
+  if (!host) return;
+  if (sao && getComputedStyle(host).position === "static") host.style.position = "relative";
+  const el = document.createElement("button");
+  el.id = "rpg-lore-badge";
+  const kind = sao ? "sao" : isFogSkin() ? "fog" : isSysSkin() ? "system" : "classic";
+  el.className = `${kind} ${sao || orb ? "mid" : "edge"}`;
   el.textContent = String(n);
   el.title = `${n} lorebook entr${n === 1 ? "y" : "ies"} this turn: tap for the Lore tab`;
-  placeLoreBadge();
-  setTimeout(() => { try { placeLoreBadge(); } catch {} }, 450);   // after the button's own entrance animation
+  if (!sao && !orb) {
+    // a side tab: the number is the tab's width, rounded like it (square tab, square number)
+    const rr = parseFloat(getComputedStyle(anchor).borderTopLeftRadius), rad = Number.isFinite(rr) ? Math.min(9, rr) : 8;
+    el.style.borderRadius = `${rad}px 0 0 ${rad}px`;
+  }
+  // its presses are its own: no dragging the button, no opening it twice
+  ["pointerdown", "mousedown", "touchstart"].forEach((t) => el.addEventListener(t, (e) => e.stopPropagation(), { passive: true }));
+  el.addEventListener("click", (e) => { e.stopPropagation(); e.preventDefault(); openLoreFromBadge(); });
+  host.appendChild(el);
+  loreBadgeFlip();
 }
-function placeLoreBadge() {
-  const el = document.getElementById("rpg-lore-badge"), anchor = loreBadgeAnchor();
+// no room under the button (near the bottom of the screen): put the number above it
+function loreBadgeFlip() {
+  const el = document.getElementById("rpg-lore-badge");
   if (!el) return;
-  if (!anchor) { el.remove(); return; }
-  const r = anchor.getBoundingClientRect(), b = el.getBoundingClientRect();
-  // the page's own width, without a scrollbar: the side tabs sit against that
-  const vw = document.documentElement.clientWidth || window.innerWidth, vh = window.innerHeight;
-  // Gray Fog's round button has a ring and glow past its edge: leave room for it
-  const gap = anchor.classList?.contains("fog-orb") ? 10 : 4;
-  // A side tab sits against the screen's edge, so the number does too: the
-  // tab's width, rounded only on the open side, centred on what you can see
-  const edge = anchor.id === "rpg-hud-container" || anchor.classList?.contains("fog-tab");
-  el.classList.toggle("edge", edge);
-  if (edge) {
-    const rr = parseFloat(getComputedStyle(anchor).borderTopLeftRadius), rad = Number.isFinite(rr) ? rr : 8;   // square tab, square number
-    el.style.width = `${Math.round(r.width)}px`;
-    el.style.borderRadius = `${Math.min(9, rad)}px 0 0 ${Math.min(9, rad)}px`;
-  } else { el.style.width = ""; el.style.borderRadius = ""; }
-  const w = edge ? Math.round(r.width) : b.width;
-  let x = edge ? r.right - w : r.left + r.width / 2 - w / 2, y = r.bottom + gap;
-  if (y + b.height > vh - 4) y = r.top - b.height - gap;                // no room below: above it
-  if (!edge) x = Math.max(4, Math.min(vw - w - 4, x));
-  el.style.left = `${Math.round(x)}px`; el.style.top = `${Math.round(y)}px`;
+  el.classList.remove("up");
+  if (el.getBoundingClientRect().bottom > window.innerHeight - 4) el.classList.add("up");
 }
 function openLoreFromBadge() {
   if ((uiSettings.skin || "classic") === "sao") {
@@ -8796,21 +8807,26 @@ function openLoreFromBadge() {
   activeTab = "lore"; isSettingsOpen = false; classicInfo = null;
   if (isMinimized) toggleMinimize(); else renderRPG();
 }
-// follow the button while it's dragged or the screen changes
-let loreBadgeRaf = 0;
-const loreBadgeFollow = () => { if (loreBadgeRaf || !document.getElementById("rpg-lore-badge")) return; loreBadgeRaf = requestAnimationFrame(() => { loreBadgeRaf = 0; try { placeLoreBadge(); } catch {} }); };
-["pointermove", "pointerup", "touchmove", "touchend"].forEach((t) => document.addEventListener(t, loreBadgeFollow, { passive: true }));
-window.addEventListener("resize", loreBadgeFollow);
+// after a drag ends or the screen changes, check it still fits below
+["pointerup", "touchend"].forEach((t) => document.addEventListener(t, () => setTimeout(() => { try { loreBadgeFlip(); } catch {} }, 60), { passive: true }));
+window.addEventListener("resize", () => { try { loreBadgeFlip(); } catch {} });
 function loreBadgeStyle() {
   if (document.getElementById("rpg-lore-badge-css")) return;
   const st = document.createElement("style");
   st.id = "rpg-lore-badge-css";
   st.textContent = `
-#rpg-lore-badge{position:fixed; z-index:99999; min-width:18px; height:17px; padding:0 5px; box-sizing:border-box; border-radius:9px;
+#rpg-lore-badge{position:absolute; z-index:2; min-width:18px; height:17px; padding:0 5px; margin:0; box-sizing:border-box; border-radius:9px;
   font:600 11px/15px system-ui, -apple-system, sans-serif; text-align:center; cursor:pointer; opacity:.6; transition:opacity .2s;
-  -webkit-tap-highlight-color:transparent; touch-action:manipulation; user-select:none}
+  -webkit-tap-highlight-color:transparent; touch-action:manipulation; user-select:none; pointer-events:auto; white-space:nowrap}
 #rpg-lore-badge:hover, #rpg-lore-badge:focus-visible{opacity:1}
-#rpg-lore-badge.edge{min-width:0; padding:0 0 0 1px; border-right:0 !important}
+/* under a side tab: its width, against the screen's edge */
+#rpg-lore-badge.edge{top:calc(100% + 4px); right:0; width:100%; min-width:0; padding:0 0 0 1px; border-right:0 !important}
+#rpg-lore-badge.edge.up{top:auto; bottom:calc(100% + 4px)}
+/* under a round button: centred, clear of Gray Fog's ring */
+#rpg-lore-badge.mid{top:calc(100% + 10px); left:50%; transform:translateX(-50%)}
+#rpg-lore-badge.mid.up{top:auto; bottom:calc(100% + 10px)}
+#rpg-lore-badge.sao.mid{top:calc(100% + 4px)}
+#rpg-lore-badge.sao.mid.up{top:auto; bottom:calc(100% + 4px)}
 #rpg-lore-badge.classic{background:rgba(0,0,0,.7); color:#C0A040; border:1px solid rgba(192,160,64,.7)}
 #rpg-lore-badge.system{background:rgba(4,10,20,.75); color:#8fd0ff; border:1px solid rgba(143,208,255,.55); box-shadow:0 0 6px rgba(90,170,255,.35)}
 #rpg-lore-badge.fog{background:rgba(24,24,29,.75); color:#d6d8e0; border:1px solid rgba(205,208,218,.45); font-family:Georgia, serif; font-weight:normal}
@@ -8889,6 +8905,7 @@ const LORE_CSS = `
 .rpg-lore-which{flex:1; text-align:center; font-weight:bold; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .rpg-lore-list{display:flex; flex-direction:column; gap:3px}
 .rpg-lore-book{font-weight:bold; opacity:.8; margin:4px 0 0; font-size:.9em; letter-spacing:.03em}
+.rpg-lore-book .tk{font-weight:normal; opacity:.6; font-size:.85em; margin-left:4px}
 .rpg-lore-row{margin-left:calc(var(--d, 0) * 12px); border:1px solid rgba(127,127,127,.3); border-radius:3px; background:rgba(127,127,127,.07); position:relative}
 .rpg-lore-row.kid{border-left:2px solid rgba(170,140,230,.6)}
 /* Both: a stripe in the book's colour, and the book's name by the title */
@@ -8911,7 +8928,8 @@ const LORE_CSS = `
 .rpg-lore-legend .lg i{width:9px; height:9px; border-radius:2px; background:var(--bk); display:inline-block}
 .rpg-lore-legend .lg b{opacity:.65; font-weight:normal}
 :is(.rpg-sao-panel, #rpg-lore-full.sao) .rpg-lore-row .bkn{filter:brightness(.62) saturate(1.3)}
-.rpg-lore-row > summary{list-style:none; cursor:pointer; display:grid; grid-template-columns:auto 1fr; gap:1px 6px; align-items:center; padding:4px 6px}
+.rpg-lore-row > summary{list-style:none; cursor:pointer; display:grid; grid-template-columns:auto 1fr auto; gap:1px 6px; align-items:center; padding:4px 6px}
+.rpg-lore-row .tk{font-size:.78em; opacity:.6; white-space:nowrap; font-variant-numeric:tabular-nums}
 .rpg-lore-row > summary::-webkit-details-marker{display:none}
 .rpg-lore-row .t{font-weight:bold; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .rpg-lore-row .why{grid-column:1 / -1; opacity:.75; font-size:.88em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
@@ -8941,6 +8959,8 @@ const LORE_CSS = `
 .rpg-lore-acts button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 8px; font-size:.92em}
 #rpg-lore-fs{display:inline-grid; place-items:center; min-width:26px}
 .rpg-lore-acts2{display:inline-flex; gap:5px}
+.rpg-lore .rpg-lore-sortbtn{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 9px; font-size:.95em; white-space:nowrap}
+.rpg-lore .rpg-lore-sortbtn.on{background:rgba(127,127,127,.32); border-color:currentColor; font-weight:bold}
 .rpg-lore-acts2 button{background:rgba(127,127,127,.14); border:1px solid rgba(127,127,127,.45); border-radius:3px; padding:2px 9px; font-size:.95em}
 /* the controls that follow the list as it scrolls */
 .rpg-lore-head{position:sticky; top:-5px; z-index:4; display:flex; flex-direction:column; gap:5px; margin:-5px -5px 0; padding:5px 5px 6px}
@@ -10339,6 +10359,7 @@ function hudFitWidthToTabs() {
 // ---- Lore & Notes only ----
 function setLoreOnly(on) {
   uiSettings.loreOnly = !!on;
+  notagWatch = null; replyReceivedAt = 0;
   saveUiSettings();
   if (on) { if (!["lore", "notes"].includes(activeTab)) activeTab = loreEnabled() ? "lore" : "notes"; if (saoPanel && !["lore", "notes", "gear"].includes(saoPanel)) saoPanel = null; }
   if (window.toastr) hudToast.info(on ? "Lore & Notes only: RPG features are off." : "RPG features are back on.");
@@ -11943,6 +11964,10 @@ function sysShowNotices(list, replyKey = "") {
 // button shows a dot until the log is opened once.
 // =====================================================================
 const CHANGELOG = [
+  { build: "2026-12-05.2", items: [
+    "Lore: each entry shows an estimated token count (and the summary a total, each book too in By book), and Sort: size lists the largest entries first.",
+    "The entry count under the minimized button is now part of the button, so it moves with it instead of being placed beside it (it no longer jumps around).",
+  ] },
   { build: "2026-11-28.24", items: [
     "New: an on/off switch in SillyTavern's Extensions panel (RPG HUD → Enable the HUD). Off, the HUD disappears and does nothing at all; on, it's back at once. No page reload, unlike disabling the extension.",
     "Lore: filter chips under the summary, one per kind with its count (Chat, Recursion, Always, Sticky, Other…). Tap one to show only those entries, more to combine them, All to show everything.",
@@ -12150,6 +12175,7 @@ const CLASSIC_HELP = [
   ["The dot", "Top right. Green: the latest reply has a valid state. Yellow: the block is broken (tap for details). Grey: no block."],
   ["Tabs", "Party, Bonds, Timers, Items, Skills, Passive, Mastery, Quest, Environment, Log, Lore and Notes. Pick a character from the name dropdown to see their tabs. When the panel is wide enough, the tab row centres itself."],
   ["Lore", "Which lorebook entries went into the latest reply, and why: Chat (a keyword in the recent messages), Recursion (a keyword in another entry's text), Always, Sticky (with how many more messages it stays on), Card, Vector, or Other. It fills in as soon as you send. Chain shows which entry set off which; By book groups them by lorebook; Both shows the chain with each entry's book. Tap an entry for its keywords (the one that matched is bold, secondary keywords dashed), where its secondary keyword was, Go to buttons that jump to the message with a keyword, Show full text and Open in lorebook. Matched but left out lists entries cut by the token budget or a probability roll. Only the latest reply is kept."],
+  ["Lore: size", "Each entry shows about how many tokens its text is (~4 characters a token, an estimate; the real count depends on your model), and the summary shows the total. Sort: size lists the largest first; tap again for the usual order. In By book, each book shows its total."],
   ["Lore: filters", "The chips under the summary show how many entries got in each way. Tap one (Chat, Recursion, Sticky…) to show only those; tap more to add them; All shows everything again. While filtered, the chain is shown flat, in the same order."],
   ["Lore: Why Other?", "For an entry the HUD can't explain, Why Other? shows what it checked when you sent: where each keyword was or wasn't found (scanned messages, older ones, other entries, the card), near misses, the secondary keywords, the scan depth and the entry's settings, with the likeliest reason. Copy it to share it. Report (in full screen; in Lore & Notes only, the footer button) does the same for the whole reply."],
   ["Lore: full screen", "The corner button next to the arrows opens Lore across the whole screen; ✕ or Esc closes it. The search box (and, full screen, all the controls) stays at the top as you scroll; the round buttons jump to the top or bottom."],
@@ -14567,7 +14593,6 @@ function scanSignature(context, chat) {
 let scanSeenMes = null;
 const checkMessage = async (manual = false, auto = false) => {
   if (!hudOn() || bondsEditMode || timersEditMode) return;
-  if (manual) console.log("RPG HUD: Manual Scan...");
 
   const context = SillyTavern.getContext();
   const chat = context?.chat;
@@ -14580,6 +14605,8 @@ const checkMessage = async (manual = false, auto = false) => {
   } else {
     scanSeen = ""; scanSeenMes = null;
   }
+  if (uiSettings.loreOnly) { renderRPG(); return; }   // Lore & Notes only: replies aren't read for a state block
+  if (manual) console.log("RPG HUD: Manual Scan...");
   const chatKey = currentChatKey(context);
   if (chatKey !== lastChatKey) {
     lastChatKey = chatKey;
@@ -14590,7 +14617,6 @@ const checkMessage = async (manual = false, auto = false) => {
     loadBondBlocklist(chatKey);       // also loads who auto-add has added in this chat
     warmTurnCache(chat);              // read older replies' blocks in spare moments, so the Log opens fast
   }
-  if (uiSettings.loreOnly) { renderRPG(); return; }   // Lore & Notes only: replies aren't read for a state block
 
   const rawBlock = findLatestRpgBlock(chat);
   if (!rawBlock) {
@@ -14679,7 +14705,7 @@ $(document).on('change', '#rpg-settings-autoinject', function() {
   const evt = event_types?.[name];
   if (!evt) return;
   eventSource.on(evt, () => {
-    if (name === "MESSAGE_RECEIVED") { replyReceivedAt = Date.now(); lastReplyAt = Date.now(); }
+    if (name === "MESSAGE_RECEIVED" && !uiSettings.loreOnly) { replyReceivedAt = Date.now(); lastReplyAt = Date.now(); }
     // an edit or deletion can change history underneath the cached ledger
     if (name === "MESSAGE_UPDATED" || name === "MESSAGE_EDITED" || name === "MESSAGE_DELETED") {
       invalidateHistoryMemory();
